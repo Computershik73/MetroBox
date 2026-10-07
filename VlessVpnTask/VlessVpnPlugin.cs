@@ -757,35 +757,44 @@ namespace VlessVpnTask
         // появлялись уже ПОСЛЕ разрыва, и приложение видело живой туннель, которого нет.
         // Канал система к этому моменту уже запустила, поэтому отменённый сеанс завершаем
         // её же путём — отключением профиля.
+        //
+        // Под замком не только решение, но и сама публикация. Когда под замком было одно
+        // решение, Disconnect (отмена задачи системой, запасной путь EndSession), пришедший
+        // сразу после него, успевал разобрать сеанс, а публикация шла следом: процесс
+        // уходил с v_TunnelUp=true, живыми таймерами, плиткой «подключено» и «up» в s_State
+        // поверх «down». Disconnect и уборка после неудачи отмечают _disconnected под этим же
+        // замком ДО разбора, поэтому теперь их разбор всегда идёт после публикации. Ничего из
+        // публикуемого этот замок не берёт и в платформу синхронно не ходит.
         private bool MarkUp(bool withWatchdog)
         {
-            bool cancelled;
             lock (_stateLock)
             {
-                cancelled = _connectAborted || _disconnected;
+                bool cancelled = _connectAborted || _disconnected;
                 // Для системы канал поднят, даже если сеанс отменён: процесс должен дожить
                 // до её Disconnect, а правило выхода смотрит на IsConnected.
                 IsConnected = !_disconnected;
+
+                if (!cancelled)
+                {
+                    SetTunnelUp(true);
+                    if (withWatchdog) StartWatchdog();
+                    PublishTile();
+                    PublishState(TunnelContract.PhaseUp, "");
+                    FileLog.Important($"{SessionTag} up");
+
+                    // Наблюдение за приложением — последним: его первый тик идёт сразу (на
+                    // другом потоке) и может тут же завершить сеанс — переподключение после
+                    // закрытия приложения. Его «сеанс завершается» должно лечь в s_State
+                    // после «up», а не перед ним.
+                    StartAppWatch();
+                    return true;
+                }
             }
 
-            if (cancelled)
-            {
-                FileLog.Important($"{SessionTag} TUN поднят, но подключение уже отменено — «up» не публикую, завершаю сеанс.");
-                EndSessionFromPlugin("отмена из приложения");
-                return false;
-            }
-
-            SetTunnelUp(true);
-            if (withWatchdog) StartWatchdog();
-            PublishTile();
-            PublishState(TunnelContract.PhaseUp, "");
-            FileLog.Important($"{SessionTag} up");
-
-            // Наблюдение за приложением — последним: его первый тик идёт сразу и может тут же
-            // завершить сеанс (переподключение после закрытия приложения). Его «сеанс
-            // завершается» должно лечь в s_State после «up», а не перед ним.
-            StartAppWatch();
-            return true;
+            // Вне замка: завершение сеанса уходит к службе VPN, держать замок незачем.
+            FileLog.Important($"{SessionTag} TUN поднят, но подключение уже отменено — «up» не публикую, завершаю сеанс.");
+            EndSessionFromPlugin("отмена из приложения");
+            return false;
         }
 
         // Connect не удался. Раньше отсюда звался Disconnect(_channel): он останавливал
