@@ -1201,7 +1201,7 @@ namespace VlessApp
             if (!SameServer(_selectedProfile, profile))
                 return $"выбран другой сервер — «{_selectedProfile.Name}»";
             if (current == null)
-                return $"сервер «{profile.Name}» пропал из списка";
+                return $"сервер «{profile.Name}» в списке больше не найти однозначно — подписка обновилась или строка удалена";
             if (string.IsNullOrEmpty(current.Address))
                 return $"у сервера «{current.Name}» не стало адреса";
             string why = WhyCannotConnect(current);
@@ -1209,24 +1209,51 @@ namespace VlessApp
         }
 
         // Тот же ли это сервер. Объекты сравнивать нельзя: подписка при обновлении
-        // пересоздаёт свои строки. Адрес, порт и ключ доступа (UUID у VLESS, пароль у
-        // Shadowsocks) однозначно задают, куда пойдёт подключение.
+        // пересоздаёт свои строки.
+        //
+        // Адреса, порта и ключа для этого мало. В подписках обычна пачка строк с одним
+        // адресом CDN, одним портом и одним UUID пользователя, которые различаются только
+        // путём, SNI или заголовком Host, — и ведут в разные страны (у Durev так устроены
+        // «Germany 92» и «USA 66» на cdn.mediacdnpro.top). Поэтому сравниваем всё, что
+        // определяет, куда и как пойдёт подключение, включая второе звено цепочки Amnezia.
         private static bool SameServer(VlessProfile a, VlessProfile b)
         {
             if (ReferenceEquals(a, b)) return true;
             if (a == null || b == null) return false;
-            return string.Equals(a.Address ?? "", b.Address ?? "", StringComparison.OrdinalIgnoreCase)
-                && a.Port == b.Port
-                && string.Equals(a.Uuid ?? "", b.Uuid ?? "", StringComparison.Ordinal)
-                && string.Equals(a.Password ?? "", b.Password ?? "", StringComparison.Ordinal);
+            return a.Port == b.Port && a.AmneziaExitPort == b.AmneziaExitPort
+                && SameText(a.Address, b.Address, true) && SameText(a.Sni, b.Sni, true)
+                && SameText(a.Host, b.Host, true) && SameText(a.AmneziaExitHost, b.AmneziaExitHost, true)
+                && SameText(a.Uuid, b.Uuid, false) && SameText(a.Password, b.Password, false)
+                && SameText(a.Method, b.Method, true) && SameText(a.Type, b.Type, true)
+                && SameText(a.Security, b.Security, true) && SameText(a.Path, b.Path, false)
+                && SameText(a.Flow, b.Flow, true) && SameText(a.PublicKey, b.PublicKey, false)
+                && SameText(a.ShortId, b.ShortId, false) && SameText(a.Mode, b.Mode, true)
+                && SameText(a.Alpn, b.Alpn, true) && SameText(a.AwgConfig, b.AwgConfig, false)
+                && SameText(a.AmneziaExitUuid, b.AmneziaExitUuid, false);
         }
 
-        // Копия сервера, которая сейчас в списке, или null, если его там больше нет.
+        private static bool SameText(string x, string y, bool ignoreCase)
+        {
+            return string.Equals(x ?? "", y ?? "",
+                ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        }
+
+        // Копия сервера, которая сейчас в списке, или null, если его там больше нет или
+        // однозначно его не опознать. Совпадений по параметрам подключения может быть
+        // несколько (подписка повторяет строку под разными именами) — тогда решают имя и
+        // подписка; не решили — null: лучше честно отказать, чем подключить не туда.
         private VlessProfile CurrentCopyOf(VlessProfile p)
         {
             if (p == null) return null;
             if (_allProfiles.Contains(p)) return p;
-            return _allProfiles.FirstOrDefault(x => SameServer(x, p));
+
+            var same = _allProfiles.Where(x => SameServer(x, p)).ToList();
+            if (same.Count == 1) return same[0];
+            if (same.Count == 0) return null;
+
+            var named = same.Where(x => SameText(x.Name, p.Name, false) &&
+                                        SameText(x.SubscriptionGroup, p.SubscriptionGroup, false)).ToList();
+            return named.Count == 1 ? named[0] : null;
         }
 
         // То, с чем подключение не состоится вовсе, — те же проверки, что в начале потока.
