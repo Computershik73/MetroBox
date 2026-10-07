@@ -944,22 +944,28 @@ namespace VlessApp
             }
             else
             {
-                if (_selectedProfile == null)
+                // Профиль берём один раз, в начале. Поток длится до 38 с (отключение
+                // прежнего туннеля и ожидание его ухода), а список всё это время живёт:
+                // строку могут сменить, удалить, заменить обновлением подписки. Раньше
+                // после ожидания писался тот профиль, что выбран в эту секунду, — без
+                // проверок, а если выбор успел обнулиться, поток падал на null.
+                var profile = _selectedProfile;
+                if (profile == null)
                 {
                     StatusText.Text = "Выберите профиль!";
                     return;
                 }
 
-                AppLog.Section("ПОДКЛЮЧЕНИЕ: " + (_selectedProfile.Name ?? "?"));
-                AppLog.W("  " + VlessProfile.Describe(_selectedProfile));
+                AppLog.Section("ПОДКЛЮЧЕНИЕ: " + (profile.Name ?? "?"));
+                AppLog.W("  " + VlessProfile.Describe(profile));
 
                 // Процесс туннеля может быть уже занят сеансом, а надпись на кнопке — ещё не
                 // успеть это показать (первая секунда после возврата из настроек). Флаг
                 // отмены, который пишет DisconnectOwnProfilesAsync ниже, молча оборвал бы
                 // идущее подключение, и пользователю пришлось бы набирать его снова.
-                if (!await ConfirmConnectOverLiveTunnelAsync(_selectedProfile)) return;
+                if (!await ConfirmConnectOverLiveTunnelAsync(profile)) return;
 
-                string badSecurity = VlessProfile.WhySecurityWontWork(_selectedProfile);
+                string badSecurity = VlessProfile.WhySecurityWontWork(profile);
                 if (badSecurity != null) AppLog.W("  ВНИМАНИЕ: " + badSecurity);
 
                 // XTLS-Vision (flow=xtls-rprx-vision) и WebSocket теперь реализованы
@@ -969,15 +975,15 @@ namespace VlessApp
                 // raw TCP и не поднимался: пользователь видел «сервер не отвечает»
                 // вместо «этого транспорта тут нет». gRPC ниже — частный случай с
                 // собственным текстом, он проверяется первым.
-                string badTransport = VlessProfile.WhyUnsupportedTransport(_selectedProfile);
+                string badTransport = VlessProfile.WhyUnsupportedTransport(profile);
                 if (badTransport != null &&
-                    !string.Equals(_selectedProfile.Type, "grpc", StringComparison.OrdinalIgnoreCase))
+                    !string.Equals(profile.Type, "grpc", StringComparison.OrdinalIgnoreCase))
                 {
                     AppLog.W("  ОТКАЗ: " + badTransport);
                     var trDialog = new ContentDialog
                     {
                         Title = "Транспорт не поддерживается",
-                        Content = $"Профиль «{_selectedProfile.Name}»: {badTransport}.\n\n" +
+                        Content = $"Профиль «{profile.Name}»: {badTransport}.\n\n" +
                                   "Поддерживаются: TCP (в том числе XTLS-Vision), WebSocket и XHTTP/SplitHTTP."
                     };
                     SetDialogCloseButton(trDialog, "ОК");
@@ -987,7 +993,7 @@ namespace VlessApp
                 }
 
                 // Блокировка gRPC транспорта
-                if (string.Equals(_selectedProfile.Type, "grpc", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(profile.Type, "grpc", StringComparison.OrdinalIgnoreCase))
                 {
                     var grpcDialog = new ContentDialog
                     {
@@ -1005,25 +1011,25 @@ namespace VlessApp
 
                 // Shadowsocks: сразу отсекаем шифры, которых у нас нет (2022-blake3-*,
                 // старые потоковые). Иначе профиль молча не подключался бы.
-                if (_selectedProfile.IsShadowsocks &&
-                    !VlessProfile.IsSupportedSsMethod(_selectedProfile.Method))
+                if (profile.IsShadowsocks &&
+                    !VlessProfile.IsSupportedSsMethod(profile.Method))
                 {
                     var ssDialog = new ContentDialog
                     {
                         Title = "Шифр не поддерживается",
-                        Content = $"Shadowsocks-шифр «{_selectedProfile.Method}» не реализован.\n\n" +
+                        Content = $"Shadowsocks-шифр «{profile.Method}» не реализован.\n\n" +
                                   "Поддерживаются: chacha20-ietf-poly1305, aes-128-gcm, aes-192-gcm, aes-256-gcm."
                     };
                     SetDialogCloseButton(ssDialog, "ОК");
 
-                    AppLog.W("  ОТКАЗ: шифр Shadowsocks «" + (_selectedProfile.Method ?? "?") + "» не реализован");
+                    AppLog.W("  ОТКАЗ: шифр Shadowsocks «" + (profile.Method ?? "?") + "» не реализован");
                     await ShowFlowDialogAsync(ssDialog, "шифр Shadowsocks не поддерживается");
                     StatusText.Text = "Подключение отменено (шифр Shadowsocks не поддерживается).";
                     return;
                 }
 
-                if (string.Equals(_selectedProfile.Type, "xhttp", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(_selectedProfile.Type, "splithttp", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(profile.Type, "xhttp", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(profile.Type, "splithttp", StringComparison.OrdinalIgnoreCase))
                 {
                     var xhttpDialog = new ContentDialog
                     {
@@ -1076,7 +1082,25 @@ namespace VlessApp
                     }
                 }
 
-                _vpnManager.WriteSettings(_selectedProfile);
+                // Пишем ровно тот профиль, что проверили в начале, — и только если он
+                // по-прежнему выбран, есть в списке и годится для подключения.
+                string invalid = WhyProfileNoLongerValid(profile);
+                if (invalid != null)
+                {
+                    AppLog.W("  ОТКАЗ после ожидания: " + invalid);
+                    StatusText.Text = "Подключение отменено: " + invalid;
+                    var goneDialog = new ContentDialog
+                    {
+                        Title = "Подключение отменено",
+                        Content = "Пока шло ожидание, " + invalid + ".\n\n" +
+                                  "Выберите сервер и нажмите кнопку ещё раз."
+                    };
+                    SetDialogCloseButton(goneDialog, "ОК");
+                    await ShowFlowDialogAsync(goneDialog, "профиль изменился во время ожидания");
+                    return;
+                }
+
+                _vpnManager.WriteSettings(profile);
                 SetPendingSelection(false);
                 AppLog.W("  настройки записаны, туннель поднимает фоновая задача (дальше — vpnlog.txt)");
 
@@ -1146,6 +1170,34 @@ namespace VlessApp
                 ? "  пользователь выбрал «Открыть настройки всё равно»"
                 : "  пользователь отменил подключение");
             return anyway;
+        }
+
+        // Почему профиль, проверенный в начале потока, больше нельзя набирать. Фраза
+        // продолжает «пока шло ожидание, …». null — всё в порядке.
+        private string WhyProfileNoLongerValid(VlessProfile profile)
+        {
+            if (!ReferenceEquals(_selectedProfile, profile))
+                return _selectedProfile == null
+                    ? $"сервер «{profile.Name}» перестал быть выбранным"
+                    : $"выбран другой сервер — «{_selectedProfile.Name}»";
+            if (!_allProfiles.Contains(profile))
+                return $"сервер «{profile.Name}» пропал из списка";
+            if (string.IsNullOrEmpty(profile.Address))
+                return $"у сервера «{profile.Name}» не стало адреса";
+            string why = WhyCannotConnect(profile);
+            return why != null ? $"сервер «{profile.Name}» стал непригоден: {why}" : null;
+        }
+
+        // То, с чем подключение не состоится вовсе, — те же проверки, что в начале потока.
+        private static string WhyCannotConnect(VlessProfile p)
+        {
+            if (string.Equals(p.Type, "grpc", StringComparison.OrdinalIgnoreCase))
+                return "транспорт gRPC не поддерживается";
+            string badTransport = VlessProfile.WhyUnsupportedTransport(p);
+            if (badTransport != null) return badTransport;
+            if (p.IsShadowsocks && !VlessProfile.IsSupportedSsMethod(p.Method))
+                return $"шифр Shadowsocks «{p.Method}» не поддерживается";
+            return null;
         }
 
         // «Подключить», когда процесс туннеля уже занят сеансом:
