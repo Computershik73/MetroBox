@@ -336,7 +336,11 @@ namespace VlessVpnTask
             if (fs != null)
             {
                 _pluginLock = fs;
-                FileLog.Important($"[LOCK] plugin.alive занят (pid {TunnelContract.CurrentProcessId()})"
+                // Сразу за замком — чей он: до своего первого s_State приложение видит запись
+                // прежнего процесса и по несовпадению номеров понимает, что она не про нас.
+                long pid = TunnelContract.CurrentProcessId();
+                TunnelContract.WriteLockOwner(pid);
+                FileLog.Important($"[LOCK] plugin.alive занят (pid {pid})"
                                   + (attempt > 1 ? $" с попытки {attempt}." : "."));
                 return true;
             }

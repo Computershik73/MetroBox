@@ -397,8 +397,12 @@ namespace VlessVpnTask
             }
         }
 
+        // Последняя опубликованная фаза — чтобы не затереть причину неудачи (см. PublishEnding).
+        private volatile string _publishedPhase = "";
+
         private void PublishState(string phase, string why)
         {
+            _publishedPhase = phase ?? "";
             TunnelContract.WriteState(new TunnelState
             {
                 Sid = _sid,
@@ -773,10 +777,14 @@ namespace VlessVpnTask
 
             SetTunnelUp(true);
             if (withWatchdog) StartWatchdog();
-            StartAppWatch();
             PublishTile();
             PublishState(TunnelContract.PhaseUp, "");
             FileLog.Important($"{SessionTag} up");
+
+            // Наблюдение за приложением — последним: его первый тик идёт сразу и может тут же
+            // завершить сеанс (переподключение после закрытия приложения). Его «сеанс
+            // завершается» должно лечь в s_State после «up», а не перед ним.
+            StartAppWatch();
             return true;
         }
 
@@ -983,7 +991,22 @@ namespace VlessVpnTask
                 return;
             }
 
+            // Сразу, здесь же, а не в задаче: каждая миллисекунда с «up» в s_State — окно,
+            // в которое перезапущенное приложение подхватит кончающийся сеанс.
+            PublishEnding(reason);
             Task.Run(() => EndSessionRunAsync(gen));
+        }
+
+        // Сеанс решено завершить — публикуем это до первой просьбы к службе VPN. Раньше
+        // s_State говорила «up» всё время, пока плагин ждал ответа службы (до 8 с, а с
+        // запасным путём и дольше), и быстро перезапущенное приложение подхватывало сеанс,
+        // который вот-вот кончится, а через секунду само закрывалось, увидев его конец. С
+        // фазой down приложение видит «процесс доживает» и ждёт его ухода. После неудачного
+        // Connect фаза уже failed, и её причину не затираем.
+        private void PublishEnding(string reason)
+        {
+            if (string.Equals(_publishedPhase, TunnelContract.PhaseFailed, StringComparison.Ordinal)) return;
+            PublishState(TunnelContract.PhaseDown, "сеанс завершается: " + reason);
         }
 
         // Номер подключения в просьбе только растёт: более ранняя просьба не должна затирать
@@ -1029,6 +1052,10 @@ namespace VlessVpnTask
                     FileLog.Important(round == 1
                         ? $"[END] Завершаю сеанс ({reason}): прошу систему отключить профиль."
                         : $"[END] Завершаю и новый сеанс ({reason}, подключение #{gen}, круг {round}): прошу систему отключить профиль.");
+
+                    // Первый круг опубликовал это ещё в EndSessionFromPlugin; новый сеанс
+                    // успел записать о себе connecting или up.
+                    if (round > 1) PublishEnding(reason);
 
                     try { await DisconnectOwnProfilesAsync(); }
                     catch (Exception ex) { FileLog.Important($"[END] Отключение профилей не удалось: {ex.Message}"); }

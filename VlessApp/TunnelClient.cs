@@ -47,18 +47,38 @@ namespace VlessApp
             catch { return TimeSpan.MaxValue; }
         }
 
+        // Номер процесса, который держит plugin.alive (его пишет плагин). 0 — неизвестно.
+        public static long LockOwnerPid()
+        {
+            return TunnelContract.ReadLockOwnerPid();
+        }
+
+        // Запись сеанса сделана не тем процессом, что держит замок: новый процесс туннеля
+        // уже занял замок, но своего сеанса ещё не записал. Запись тогда говорит о прежнем
+        // процессе — его «down» нельзя принимать за доживающий процесс, а «up» — за живой
+        // туннель. Номер владельца или записи неизвестен (0) — судим по записи, как раньше.
+        public static bool IsPreviousProcessRecord(LockState lockState, TunnelState state, long lockOwnerPid)
+        {
+            return lockState == LockState.Held && lockOwnerPid != 0 &&
+                   state != null && state.Pid != 0 && state.Pid != lockOwnerPid;
+        }
+
         // Состояние туннеля по замку его процесса и сеансу, который плагин публикует сам.
         //   замок свободен            → Disconnected: процесса нет, что бы ни лежало в s_State;
+        //   занят, запись прежнего
+        //   процесса                  → Connecting: новый процесс только запущен;
         //   занят, фаза up            → Connected;
         //   занят, фаза connecting    → Connecting (в том числе повторный набор системой
         //                               поверх живого туннеля — это не обрыв);
-        //   занят, фаза down/failed   → Disconnecting: сеанс кончился, процесс доделывает выход;
+        //   занят, фаза down/failed   → Disconnecting: сеанс кончился (или кончается),
+        //                               процесс доделывает выход;
         //   занят, сеанса не видно    → Connecting: процесс запущен, но до Connect не дошёл.
         // Unknown сюда не передают: по нему ничего не решаем, вызывающий откатывается к
         // прежнему опросу профиля.
-        public static VpnManagementConnectionStatus StatusOf(LockState lockState, TunnelState state)
+        public static VpnManagementConnectionStatus StatusOf(LockState lockState, TunnelState state, long lockOwnerPid)
         {
             if (lockState != LockState.Held) return VpnManagementConnectionStatus.Disconnected;
+            if (IsPreviousProcessRecord(lockState, state, lockOwnerPid)) return VpnManagementConnectionStatus.Connecting;
             if (IsPhase(state, TunnelContract.PhaseUp)) return VpnManagementConnectionStatus.Connected;
             if (IsPhase(state, TunnelContract.PhaseDown) || IsPhase(state, TunnelContract.PhaseFailed))
                 return VpnManagementConnectionStatus.Disconnecting;
@@ -67,16 +87,18 @@ namespace VlessApp
 
         // Строка для журнала: что видно о туннеле. Номер процесса — чтобы сопоставить с
         // [PROC] в vpnlog.txt, номер сеанса — с «открываю настройки VPN (sid=N)».
-        public static string Describe(LockState lockState, TunnelState state)
+        public static string Describe(LockState lockState, TunnelState state, long lockOwnerPid)
         {
             var sb = new StringBuilder();
             sb.Append("замок ").Append(lockState);
+            if (lockState == LockState.Held && lockOwnerPid != 0) sb.Append(" (pid ").Append(lockOwnerPid).Append(')');
             if (state == null) return sb.Append(", сеанса нет").ToString();
 
             sb.Append(", фаза ").Append(string.IsNullOrEmpty(state.Phase) ? "?" : state.Phase);
             sb.Append(", sid=").Append(state.Sid);
             if (!string.IsNullOrEmpty(state.Origin)) sb.Append(" (").Append(state.Origin).Append(')');
             if (state.Pid != 0) sb.Append(", pid ").Append(state.Pid);
+            if (IsPreviousProcessRecord(lockState, state, lockOwnerPid)) sb.Append(" — запись прежнего процесса");
             if (!string.IsNullOrEmpty(state.Name)) sb.Append(", '").Append(state.Name).Append('\'');
             if (!string.IsNullOrEmpty(state.Why)) sb.Append(" — ").Append(state.Why);
             return sb.ToString();

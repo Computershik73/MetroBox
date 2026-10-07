@@ -62,6 +62,7 @@ namespace VlessVpnTask
         private const string DialAtKey = "s_DialAt";
         private const string ConsumedSidKey = "s_ConsumedSid";
         private const string EndRequestedAtKey = "s_EndRequestedAt";
+        private const string LockPidKey = "s_LockPid";
         private const string IpCacheKey = "v_IpCache";
 
         // Набор из приложения считается своим, если плагин дошёл до Connect не позже
@@ -109,6 +110,24 @@ namespace VlessVpnTask
                 return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
             catch { return null; }
+        }
+
+        // Номер процесса, который держит plugin.alive. Пишет плагин сразу после захвата замка.
+        //
+        // s_State переживает процессы. Новый процесс туннеля, уже занявший замок, но ещё не
+        // дошедший до Connect, показывал приложению запись прежнего: «down» — и сверка при
+        // запуске отключала свежее подключение как доживающий процесс, — или даже «up» от
+        // процесса, убитого системой, — и приложение подхватывало несуществующий туннель.
+        // Сравнив Pid записи с владельцем замка, приложение видит, что запись чужая.
+        internal static void WriteLockOwner(long pid)
+        {
+            try { Settings[LockPidKey] = pid; } catch { }
+        }
+
+        // 0 — неизвестно: не записан, или номер процесса узнать не удалось.
+        public static long ReadLockOwnerPid()
+        {
+            try { return (Settings[LockPidKey] as long?) ?? 0; } catch { return 0; }
         }
 
         // ===================== состояние сеанса (пишет плагин) =====================

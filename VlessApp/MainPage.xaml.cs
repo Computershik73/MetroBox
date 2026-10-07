@@ -257,67 +257,119 @@ namespace VlessApp
         // туннеле, который как раз разбирался, закрывалось само сразу после запуска.
         //
         //   замок свободен, сеанс connecting/up → процесс умер без Disconnect; помечаем down;
+        //   замок занят, запись от прежнего
+        //   процесса (pid не владельца замка)  → новый процесс только запущен: идёт
+        //                                        подключение, не мешаем;
         //   замок занят, сеанс up              → подхватываем: обычный «подключён»;
         //   занят, connecting моложе 30 с      → идёт подключение, не мешаем;
         //   занят, down/failed или connecting
         //   старше 30 с                        → отменяем, отключаем свои профили, ждём ухода.
+        //
+        // down бывает и у сеанса, который плагин только решил завершить (закрыли приложение):
+        // такой не подхватываем — он вот-вот кончится, и приложение закрылось бы само.
         //
         // Настройки VPN отсюда не открываются никогда — только по нажатию пользователя.
         // По PreviousExecutionState ничего не решаем: Terminated бывает и после выгрузки
         // приложения системой, о которой пользователь не просил.
         private async Task ReconcileTunnelAsync()
         {
-            var lockState = TunnelClient.ProbePlugin();
-            var state = VlessVpnTask.TunnelContract.ReadState();
-            string seen = TunnelClient.Describe(lockState, state);
-
-            if (lockState == VlessVpnTask.LockState.Unknown)
+            for (int pass = 1; ; pass++)
             {
-                AppLog.W("[ТУННЕЛЬ] при запуске: замок не читается — сверку пропускаю (" + seen + ")");
+                var lockState = TunnelClient.ProbePlugin();
+                var state = VlessVpnTask.TunnelContract.ReadState();
+                long owner = TunnelClient.LockOwnerPid();
+                string seen = TunnelClient.Describe(lockState, state, owner);
+
+                if (lockState == VlessVpnTask.LockState.Unknown)
+                {
+                    AppLog.W("[ТУННЕЛЬ] при запуске: замок не читается — сверку пропускаю (" + seen + ")");
+                    return;
+                }
+
+                bool connecting = TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseConnecting);
+                bool up = TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp);
+
+                if (lockState == VlessVpnTask.LockState.Free)
+                {
+                    _tunnelStatus = VpnManagementConnectionStatus.Disconnected;
+                    if (connecting || up) MarkDeadSessionDown(state, seen);
+                    else AppLog.W("[ТУННЕЛЬ] при запуске: процесса туннеля нет (" + seen + ")");
+                    ApplyPendingSelection("при запуске");
+                    return;
+                }
+
+                bool previous = TunnelClient.IsPreviousProcessRecord(lockState, state, owner);
+                if (up && !previous)
+                {
+                    // Интерфейс «подключён» ставим сразу, а не на следующем тике опроса: иначе
+                    // нажатие в эту секунду ушло бы в ветку подключения и сорвало живой туннель.
+                    AppLog.W("[ТУННЕЛЬ] при запуске: туннель работает — подхватываю (" + seen + ")");
+                    ApplyVpnStatus(VpnManagementConnectionStatus.Connected, TunnelDisplayName(state), state.Host);
+                    return;
+                }
+
+                bool ending = !previous &&
+                              (TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseDown) ||
+                               TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseFailed));
+                bool stuck = !previous && connecting && TunnelClient.AgeOf(state) > StaleConnectingAge;
+                if (!ending && !stuck)
+                {
+                    // Подключение набрано из настроек или системой, либо процесс только запущен
+                    // и сеанса ещё не записал (запись тогда пуста или от прежнего процесса).
+                    // Опрос покажет, чем кончится. Кнопку не гасим: застрявшее подключение
+                    // иначе нечем было бы отменить. Но «ПОДКЛЮЧИТЬ» на ней сейчас — неправда;
+                    // finally в MainPage_Loaded по этому состоянию покажет «ПОДКЛЮЧЕНИЕ…», а
+                    // нажатие спросит, прежде чем отменять.
+                    AppLog.W("[ТУННЕЛЬ] при запуске: " +
+                             (previous ? "процесс туннеля только запущен, сеанс ещё не записан" : "идёт подключение") +
+                             " — не мешаю (" + seen + ")");
+                    StatusText.Text = "Идёт подключение…";
+                    _tunnelStatus = VpnManagementConnectionStatus.Connecting;
+                    return;
+                }
+
+                // Прежде чем отключать, смотрим ещё раз через секунду. Новый процесс туннеля
+                // мог только что занять замок и ещё не успеть записать себя владельцем — тогда
+                // видна запись прежнего процесса, и отключение оборвало бы свежее подключение.
+                if (pass == 1)
+                {
+                    ShowProgress("Проверяю прежний туннель…", "ПОДОЖДИТЕ…");
+                    await Task.Delay(ReconcileRecheckDelay);
+                    if (!SameTunnelPicture(lockState, state, owner))
+                    {
+                        AppLog.W("[ТУННЕЛЬ] при запуске: за секунду картина сменилась — сверяю заново (" + seen + ")");
+                        continue;
+                    }
+                }
+
+                AppLog.W("[ТУННЕЛЬ] при запуске: " +
+                         (stuck ? "подключение зависло" : "процесс туннеля доживает после конца сеанса") +
+                         " — отключаю и жду ухода (" + seen + ")");
+                await EndPreviousTunnelAsync();
                 return;
             }
+        }
 
-            bool connecting = TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseConnecting);
-            bool up = TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp);
+        // Сколько ждать перед тем, как отключать увиденный при запуске туннель.
+        private static readonly TimeSpan ReconcileRecheckDelay = TimeSpan.FromSeconds(1);
 
-            if (lockState == VlessVpnTask.LockState.Free)
-            {
-                _tunnelStatus = VpnManagementConnectionStatus.Disconnected;
-                if (connecting || up) MarkDeadSessionDown(state, seen);
-                else AppLog.W("[ТУННЕЛЬ] при запуске: процесса туннеля нет (" + seen + ")");
-                ApplyPendingSelection("при запуске");
-                return;
-            }
+        // Та же ли картина, что секунду назад: замок занят тем же владельцем, запись сеанса
+        // та же самая.
+        private static bool SameTunnelPicture(VlessVpnTask.LockState lockState, VlessVpnTask.TunnelState state, long owner)
+        {
+            if (TunnelClient.ProbePlugin() != lockState) return false;
+            if (TunnelClient.LockOwnerPid() != owner) return false;
+            var again = VlessVpnTask.TunnelContract.ReadState();
+            if (state == null || again == null) return state == null && again == null;
+            return again.Sid == state.Sid && again.Pid == state.Pid &&
+                   again.AtUtcTicks == state.AtUtcTicks &&
+                   string.Equals(again.Phase, state.Phase, StringComparison.Ordinal);
+        }
 
-            if (up)
-            {
-                // Интерфейс «подключён» ставим сразу, а не на следующем тике опроса: иначе
-                // нажатие в эту секунду ушло бы в ветку подключения и сорвало живой туннель.
-                AppLog.W("[ТУННЕЛЬ] при запуске: туннель работает — подхватываю (" + seen + ")");
-                ApplyVpnStatus(VpnManagementConnectionStatus.Connected, TunnelDisplayName(state), state.Host);
-                return;
-            }
-
-            bool ending = TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseDown) ||
-                          TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseFailed);
-            bool stuck = connecting && TunnelClient.AgeOf(state) > StaleConnectingAge;
-            if (!ending && !stuck)
-            {
-                // Подключение набрано из настроек или системой, либо процесс только запущен
-                // и сеанса ещё не записал. Опрос покажет, чем кончится.
-                // Кнопку не гасим: застрявшее подключение иначе нечем было бы отменить. Но
-                // «ПОДКЛЮЧИТЬ» на ней сейчас — неправда; finally в MainPage_Loaded по этому
-                // состоянию покажет «ПОДКЛЮЧЕНИЕ…», а нажатие спросит, прежде чем отменять.
-                AppLog.W("[ТУННЕЛЬ] при запуске: идёт подключение — не мешаю (" + seen + ")");
-                StatusText.Text = "Идёт подключение…";
-                _tunnelStatus = VpnManagementConnectionStatus.Connecting;
-                return;
-            }
-
-            AppLog.W("[ТУННЕЛЬ] при запуске: " +
-                     (stuck ? "подключение зависло" : "процесс туннеля доживает после конца сеанса") +
-                     " — отключаю и жду ухода (" + seen + ")");
-
+        // Процесс туннеля доживает после конца сеанса или завис в подключении: отменяем,
+        // отключаем свои профили и ждём его ухода.
+        private async Task EndPreviousTunnelAsync()
+        {
             // DisconnectOwnProfilesAsync первым делом пишет флаг отмены: зависший Connect
             // бросит попытки сам, не дожидаясь Disconnect от системы.
             ShowProgress("Завершаю прежний туннель…", "ПОДОЖДИТЕ…");
@@ -500,8 +552,9 @@ namespace VlessApp
                 }
 
                 var state = VlessVpnTask.TunnelContract.ReadState();
-                var status = TunnelClient.StatusOf(lockState, state);
-                LogTunnelState(status + " — " + TunnelClient.Describe(lockState, state));
+                long owner = TunnelClient.LockOwnerPid();
+                var status = TunnelClient.StatusOf(lockState, state, owner);
+                LogTunnelState(status + " — " + TunnelClient.Describe(lockState, state, owner));
 
                 // Процесса туннеля нет — отложенный выбор можно писать. До ApplyVpnStatus:
                 // при переходе «подключён → отключён» оно закрывает приложение.
@@ -784,7 +837,8 @@ namespace VlessApp
         {
             var lockState = TunnelClient.ProbePlugin();
             if (lockState == VlessVpnTask.LockState.Unknown) return;
-            _tunnelStatus = TunnelClient.StatusOf(lockState, VlessVpnTask.TunnelContract.ReadState());
+            _tunnelStatus = TunnelClient.StatusOf(lockState, VlessVpnTask.TunnelContract.ReadState(),
+                                                  TunnelClient.LockOwnerPid());
         }
 
         // Ход долгого ожидания. Строка состояния в разметке скрыта (StatusText Collapsed —
@@ -1085,26 +1139,32 @@ namespace VlessApp
             if (lockState != VlessVpnTask.LockState.Held) return true;
 
             var state = VlessVpnTask.TunnelContract.ReadState();
-            string seen = TunnelClient.Describe(lockState, state);
+            long owner = TunnelClient.LockOwnerPid();
+            bool previous = TunnelClient.IsPreviousProcessRecord(lockState, state, owner);
+            string seen = TunnelClient.Describe(lockState, state, owner);
 
-            if (TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp))
+            if (!previous && TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp))
             {
                 AppLog.W("  туннель уже поднят — подхватываю его, заново не набираю (" + seen + ")");
                 ApplyVpnStatus(VpnManagementConnectionStatus.Connected, TunnelDisplayName(state), state.Host);
                 return false;
             }
 
-            if (!IsYoungConnecting(lockState, state)) return true;
+            if (!IsYoungConnecting(lockState, state, owner)) return true;
 
-            if (IsSameServer(state, profile))
+            // Процесс только запущен и своего сеанса не записал: куда он подключается, видно
+            // по настройкам туннеля — именно их он прочитает в Connect.
+            var session = previous || state == null ? TunnelSettingsIdentity() : state;
+
+            if (IsSameServer(session, profile))
             {
                 AppLog.W("  идёт подключение к этому же серверу — нажатие пропускаю (" + seen + ")");
                 StatusText.Text = "Идёт подключение…";
                 return false;
             }
 
-            string current = !string.IsNullOrEmpty(state?.Name) ? state.Name
-                           : !string.IsNullOrEmpty(state?.Host) ? state.Host
+            string current = !string.IsNullOrEmpty(session?.Name) ? session.Name
+                           : !string.IsNullOrEmpty(session?.Host) ? session.Host
                            : "другому серверу";
             AppLog.W("  идёт подключение к другому серверу — спрашиваю, отменить ли его (" + seen + ")");
 
@@ -1126,16 +1186,32 @@ namespace VlessApp
         }
 
         // Процесс туннеля занят подключением, которое ещё может закончиться само: фаза
-        // connecting моложе 30 с, или процесс только запущен и сеанса ещё не записал.
-        private static bool IsYoungConnecting(VlessVpnTask.LockState lockState, VlessVpnTask.TunnelState state)
+        // connecting моложе 30 с, или процесс только запущен и сеанса ещё не записал (записи
+        // нет вовсе или она от прежнего процесса).
+        private static bool IsYoungConnecting(VlessVpnTask.LockState lockState, VlessVpnTask.TunnelState state, long owner)
         {
             if (lockState != VlessVpnTask.LockState.Held) return false;
-            if (state == null) return true;
+            if (state == null || TunnelClient.IsPreviousProcessRecord(lockState, state, owner)) return true;
             if (TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseConnecting))
                 return TunnelClient.AgeOf(state) <= StaleConnectingAge;
             return !TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp) &&
                    !TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseDown) &&
                    !TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseFailed);
+        }
+
+        // Сервер, который прочитает из настроек туннеля процесс, ещё не записавший сеанс.
+        private static VlessVpnTask.TunnelState TunnelSettingsIdentity()
+        {
+            try
+            {
+                var s = Windows.Storage.ApplicationData.Current.LocalSettings.Values;
+                return new VlessVpnTask.TunnelState
+                {
+                    Host = (s["v_Address"] as string) ?? "",
+                    Name = (s["v_Name"] as string) ?? "",
+                };
+            }
+            catch { return null; }
         }
 
         // Тот ли это сервер, к которому идёт подключение. Сравниваем всё, что сеанс о себе
