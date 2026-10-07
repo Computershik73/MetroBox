@@ -556,19 +556,29 @@ namespace VlessVpnTask
         private static readonly System.Threading.SemaphoreSlim HandshakeGate =
             new System.Threading.SemaphoreSlim(2, 2);
 
-        // Очередь ждали без срока. Рукопожатия гаснущего движка прошлого сеанса ещё держали
-        // места, и новое подключение стояло за ними неопределённо долго — прямо внутри
-        // Connect, который держит поток платформы. Теперь не дольше 8 с; false — место не
+        // Срок ожидания очереди задаёт вызывающий. Внутри Connect он нужен: рукопожатия
+        // гаснущего движка прошлого сеанса ещё держали места, и подключение стояло за ними
+        // неопределённо долго, держа поток платформы. Соединениям внутри сеанса срок вреден:
+        // на vision и цепочке Amnezia каждый поток делает своё рукопожатие, и страница или
+        // speedtest с десятками потоков законно стоят в очереди дольше 8 с, а потом проходят;
+        // со сроком они обрывались, хотя TCP до сервера уже был открыт. Поэтому у них срока
+        // нет, как было раньше, а у Connect — 8 с и его токен отмены. false — место не
         // досталось, рукопожатие считается неудавшимся, а LeaveHandshakeGate звать НЕЛЬЗЯ.
-        private const int HandshakeGateWaitMs = 8000;
-
-        public static async Task<bool> EnterHandshakeGateAsync()
+        public static async Task<bool> EnterHandshakeGateAsync(int timeoutMs, System.Threading.CancellationToken ct)
         {
             if (HandshakeGate.Wait(0)) return true;
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            if (!await HandshakeGate.WaitAsync(HandshakeGateWaitMs))
+            try
             {
-                FileLog.Important("[REALITY GATE] очередь не освободилась за 8 с");
+                if (!await HandshakeGate.WaitAsync(timeoutMs, ct))
+                {
+                    FileLog.Important($"[REALITY GATE] очередь не освободилась за {timeoutMs / 1000} с");
+                    return false;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                FileLog.W($"[REALITY GATE] Подключение отменено, пока соединение ждало очереди рукопожатий ({sw.ElapsedMilliseconds} мс).");
                 return false;
             }
             FileLog.W($"[REALITY GATE] Ожидание очереди рукопожатий: {sw.ElapsedMilliseconds} мс.");
@@ -1360,6 +1370,13 @@ namespace VlessVpnTask
         private System.IO.Stream _outStream;
         private volatile bool _closed;
 
+        // Сколько ждать места в очереди рукопожатий REALITY и до какой отмены. По умолчанию
+        // без срока и без отмены — так ждут соединения внутри сеанса; Connect ставит свои:
+        // 8 с и токен подключения (отмена приложением, бюджет 25 с). См.
+        // RealityTls13Stream.EnterHandshakeGateAsync.
+        internal int HandshakeGateWaitMs { get; set; } = System.Threading.Timeout.Infinite;
+        internal System.Threading.CancellationToken HandshakeGateToken { get; set; }
+
         // Тайминги для разбора обрыва: сервер закрывает поток в ответ на наш запрос
         // или ещё раньше, на Client Finished? Отличить можно только по времени
         // относительно RTT, поэтому все три величины держим рядом.
@@ -1699,10 +1716,19 @@ namespace VlessVpnTask
                     // Ждём очередь ДО запуска таймера: иначе соединение, простоявшее
                     // в очереди, отвалилось бы по таймауту, ни разу не выйдя в сеть.
                     // Место не досталось — рукопожатия не было, освобождать нечего.
-                    if (!await RealityTls13Stream.EnterHandshakeGateAsync())
+                    if (!await RealityTls13Stream.EnterHandshakeGateAsync(HandshakeGateWaitMs, HandshakeGateToken))
                     {
-                        FileLog.W("[VLESS CONN ERROR] Рукопожатие не начато: очередь рукопожатий занята.");
+                        FileLog.W("[VLESS CONN ERROR] Рукопожатие не начато: место в очереди рукопожатий не досталось.");
                         Close();
+                        return false;
+                    }
+
+                    // Пока соединение стояло в очереди, его закрыли (Connect бросил попытку,
+                    // ОС закрыла поток): рукопожатие уже никому не нужно, место отдаём сразу,
+                    // а не держим его ради мёртвого соединения.
+                    if (_closed)
+                    {
+                        RealityTls13Stream.LeaveHandshakeGate();
                         return false;
                     }
                     bool timedOut, ok;

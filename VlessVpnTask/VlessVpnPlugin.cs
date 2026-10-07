@@ -311,6 +311,7 @@ namespace VlessVpnTask
         private const int MuxAttempts = 3;
         private const int MuxMinAttemptBudgetMs = 9000;   // TCP до 8 с + запас на рукопожатие
         private const int MuxPauseBetweenAttemptsMs = 1000;
+        private const int ConnectHandshakeGateWaitMs = 8000;
         private const int LoopbackWaitMs = 3000;
 
         // MUX-соединение до подъёма TUN. Раньше это были три попытки без общего предела:
@@ -334,7 +335,14 @@ namespace VlessVpnTask
                         PhysicalAdapter = PhysicalIp.IPInformation.NetworkAdapter;
                     }
 
-                    var conn = new VlessConnection(_config, _channel);
+                    // Очередь рукопожатий ждём не дольше 8 с и до отмены подключения: за
+                    // местами могут стоять рукопожатия гаснущего движка прошлого сеанса.
+                    // Соединения внутри сеанса ждут без срока (VlessConnection).
+                    var conn = new VlessConnection(_config, _channel)
+                    {
+                        HandshakeGateWaitMs = ConnectHandshakeGateWaitMs,
+                        HandshakeGateToken = ct,
+                    };
                     var start = conn.StartAsync();
                     if (await Task.WhenAny(start, Task.Delay(RemainingBudgetMs(), ct)) != start)
                     {
