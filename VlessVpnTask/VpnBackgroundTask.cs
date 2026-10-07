@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
@@ -15,16 +16,28 @@ namespace VlessVpnTask
         private static readonly object _gate = new object();
         private static bool _wired;
         private static volatile bool _exiting;
-        private static BackgroundTaskDeferral _deferral;
+
+        // Отсрочки ВСЕХ активаций процесса. Раньше была одна статическая переменная, и
+        // каждая новая активация затирала прежнюю отсрочку: та так и оставалась
+        // незавершённой, а при выходе завершалась только последняя. Теперь при выходе
+        // завершаются все. Доступ только под _gate.
+        private static readonly List<BackgroundTaskDeferral> _deferrals = new List<BackgroundTaskDeferral>();
+        private static int _activations;
 
         public void Run(IBackgroundTaskInstance taskInstance)
         {
             FileLog.Init();
 
-            // Deferral берём на КАЖДУЮ активацию. Завершаем его либо при чистом выходе
-            // (TearDownAndExit), либо если событие обработалось синхронно с ошибкой.
-            _deferral = taskInstance.GetDeferral();
+            // Deferral берём на КАЖДУЮ активацию и держим до выхода процесса.
+            var deferral = taskInstance.GetDeferral();
+            lock (_gate) _deferrals.Add(deferral);
             taskInstance.Canceled += OnCanceled;
+
+            // Каждая активация — событие платформы (подключение, отключение, повторный
+            // набор). Раньше они уходили только в Debug.WriteLine, и по журналу телефона
+            // нельзя было понять, сколько раз система поднимала плагин и в каком процессе.
+            int n = System.Threading.Interlocked.Increment(ref _activations);
+            FileLog.Important($"[BG TASK] Активация #{n} (pid {TunnelContract.CurrentProcessId()}).");
 
             // Подписку на Disconnected делаем один раз на процесс.
             lock (_gate)
@@ -58,8 +71,6 @@ namespace VlessVpnTask
                     _wired = true;
                 }
             }
-
-            Debug.WriteLine("[BG TASK] Активация фоновой задачи VPN.");
 
             try
             {
@@ -98,10 +109,9 @@ namespace VlessVpnTask
 
             try { FileLog.Important("[BG TASK] TearDown: гашу плагин."); } catch { }
 
-            // Запоминаем, какое подключение гасим и чья это отсрочка: если за время
-            // ожидания придёт новое подключение, выходить будет нельзя.
+            // Запоминаем, какое подключение гасим: если за время ожидания придёт новое
+            // подключение, выходить будет нельзя.
             int generation = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration);
-            var deferral = _deferral;
 
             // 1) синхронно освобождаем ресурсы плагина (сокеты, движок, loopback)
             try { _plugin.Disconnect(null); } catch { }
@@ -126,16 +136,14 @@ namespace VlessVpnTask
                 {
                     try { FileLog.Important("[BG TASK] TearDown отменён: пока процесс закрывался, пришло новое подключение."); } catch { }
 
-                    // Свою отсрочку закрываем, только если она уже не нужна новому сеансу.
-                    if (!ReferenceEquals(deferral, _deferral)) { try { deferral?.Complete(); } catch { } }
+                    // Отсрочки не трогаем: они все завершатся при настоящем выходе.
                     _exiting = false;
                     return;
                 }
 
                 try { FileLog.Important("[BG TASK] TearDown: отпускаю задачу и выхожу."); } catch { }
 
-                try { deferral?.Complete(); } catch { }
-                if (ReferenceEquals(deferral, _deferral)) _deferral = null;
+                CompleteAllDeferrals();
 
                 try { Windows.ApplicationModel.Core.CoreApplication.Exit(); }
                 catch (Exception ex)
@@ -143,6 +151,22 @@ namespace VlessVpnTask
                     try { FileLog.Important($"[BG TASK] CoreApplication.Exit не удался: {ex.Message}"); } catch { }
                 }
             });
+        }
+
+        // Complete() — разрешение системе снять задачу. Завершаем все накопленные
+        // отсрочки разом, по одной копии списка: вызывать чужой код под замком незачем.
+        private static void CompleteAllDeferrals()
+        {
+            BackgroundTaskDeferral[] all;
+            lock (_gate)
+            {
+                all = _deferrals.ToArray();
+                _deferrals.Clear();
+            }
+            foreach (var d in all)
+            {
+                try { d.Complete(); } catch { }
+            }
         }
     }
 }
