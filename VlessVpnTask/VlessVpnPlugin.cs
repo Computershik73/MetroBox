@@ -822,13 +822,30 @@ namespace VlessVpnTask
             // запасной путь с остановкой канала больше не нужен.
             try { _endSignal?.TrySetResult(true); } catch { }
 
+            // Disconnect посреди Connect (отмена задачи системой, запасной путь EndSession):
+            // подключение бросаем сразу, а не после всех его попыток.
+            if (System.Threading.Volatile.Read(ref ConnectInFlight) > 0)
+            {
+                _connectAborted = true;
+                FileLog.Important("[VPN PLUGIN] Disconnect посреди Connect — отменяю подключение.");
+            }
+            try { System.Threading.Volatile.Read(ref _connectCts)?.Cancel(); } catch { }
+
             bool reentrant;
             lock (_stateLock)
             {
                 reentrant = _disconnected;
                 _disconnected = true;
             }
-            if (reentrant) { try { channel?.Stop(); } catch { } return; }
+            if (reentrant)
+            {
+                // Ресурсы уже освобождены (наш собственный Disconnect, уборка после
+                // неудачного Connect). Раньше эта ветка молчала, и Disconnect системы,
+                // пришедший после нашей уборки, в журнале не был виден вовсе.
+                FileLog.Important("[VPN PLUGIN] Disconnect: сеанс уже закрыт — только останавливаю канал.");
+                try { channel?.Stop(); } catch { }
+                return;
+            }
 
             FileLog.Important("[VPN PLUGIN] Disconnect: освобождаю ресурсы...");
             ReleaseSessionResources();
@@ -836,6 +853,10 @@ namespace VlessVpnTask
             try { channel?.Stop(); } catch { }
 
             IsConnected = false;
+            PublishState(TunnelContract.PhaseDown, "");
+            FileLog.Important($"{SessionTag} down");
+
+            // Фоновая задача по этому событию просит выход процесса.
             try { Disconnected?.Invoke(); } catch { }
             FileLog.Important("[VPN PLUGIN] Disconnect: ресурсы освобождены.");
         }
@@ -861,12 +882,33 @@ namespace VlessVpnTask
             try { H2MuxRegistry.Reset(); } catch { }
             try { _awgEngine?.SignalStop(); } catch { }
             _awgEngine = null;
-            try { _natEngine?.SignalStop(); } catch { }
 
-            try { _dummyTransport?.Dispose(); } catch { }
+            // Остановленный движок раньше оставался в поле: Encapsulate продолжал кормить его
+            // пакетами (в журнале — строки ENCAP после Disconnect), а следующий Connect в том
+            // же процессе принимал его за «живой TUN» и пропускал DNS.
+            var nat = _natEngine;
+            _natEngine = null;
+            try { nat?.SignalStop(); } catch { }
+
+            DisposeLoopback();
+        }
+
+        // Петля loopback сеанса: писатель триггера и оба сокета. Писатель — первым: он
+        // пишет в поток сокета-триггера. Поля обнуляются до Dispose, чтобы триггер
+        // Decapsulate, сработавший в этот момент, не взял уже закрытый объект.
+        private void DisposeLoopback()
+        {
+            var writer = _triggerWriter;
+            _triggerWriter = null;
+            try { writer?.Dispose(); } catch { }
+
+            var transport = _dummyTransport;
             _dummyTransport = null;
-            try { _dummyTrigger?.Dispose(); } catch { }
+            try { transport?.Dispose(); } catch { }
+
+            var trigger = _dummyTrigger;
             _dummyTrigger = null;
+            try { trigger?.Dispose(); } catch { }
         }
 
         // ===================== плагин сам завершает сеанс =====================
