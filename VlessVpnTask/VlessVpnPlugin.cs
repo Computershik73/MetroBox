@@ -514,6 +514,8 @@ namespace VlessVpnTask
             PublishState(TunnelContract.PhaseConnecting, "");
             FileLog.Important($"{SessionTag} connecting: '{_sessionName}' → {_sessionHost}");
 
+            ArmAppWatchAtConnect(restartOverLiveTun);
+
             _channel = channel;
 
             PhysicalIp = GetPhysicalIpHostName();
@@ -1488,44 +1490,36 @@ namespace VlessVpnTask
         // Взводимся, только увидев приложение живым хотя бы раз. Если туннель подняли
         // из центра уведомлений, вообще не открывая приложение, файл свободен с самого
         // начала, и гасить такой туннель было бы ошибкой.
+        //
+        // Смотреть начинаем уже в начале Connect: пользователь набирает туннель из
+        // приложения, система открывает настройки, и закрыть приложение крестиком можно,
+        // ещё пока туннель поднимается. Если ждать первого тика после подъёма, такое
+        // закрытие оставалось незамеченным, и туннель жил сиротой. При повторном Connect
+        // поверх живого TUN (система переподключает сама) взвод не сбрасываем: это тот же
+        // сеанс, и приложение, которое мы уже видели, никуда не делось от переподключения.
+        //
+        // Закрытие приложения завершает сеанс через систему (EndSessionFromPlugin), а не
+        // остановкой канала: после Stop() система тут же набирала профиль заново.
 
-        private const string AppAliveLockName = "app.alive";
         private const int AppWatchPeriodMs = 2000;
 
         private System.Threading.Timer _appWatch;
         private int _appWatchBusy;
-        private bool _appSeenAlive;
+        private volatile bool _appSeenAlive;
 
-        private enum AppPresence { Alive, Gone, Unknown }
-
-        private static AppPresence ProbeApp()
+        // В начале Connect. Холодный старт начинает наблюдение с чистого листа.
+        private void ArmAppWatchAtConnect(bool restartOverLiveTun)
         {
-            string path;
-            try { path = System.IO.Path.Combine(ApplicationData.Current.LocalFolder.Path, AppAliveLockName); }
-            catch { return AppPresence.Unknown; }
-
-            try
-            {
-                // Открываем только на чтение и никому не мешаем: если приложение держит
-                // файл монопольно, открытие упадёт с нарушением совместного доступа.
-                using (new System.IO.FileStream(path, System.IO.FileMode.Open,
-                                                System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite))
-                {
-                    return AppPresence.Gone;
-                }
-            }
-            catch (System.IO.FileNotFoundException) { return AppPresence.Gone; }
-            catch (System.IO.IOException ex) when ((ex.HResult & 0xFFFF) == 32)   // ERROR_SHARING_VIOLATION
-            {
-                return AppPresence.Alive;
-            }
-            catch { return AppPresence.Unknown; }
+            if (!restartOverLiveTun) _appSeenAlive = false;
+            if (TunnelContract.ProbeLock(TunnelContract.AppLockName) != LockState.Held) return;
+            if (!_appSeenAlive)
+                FileLog.Important("[APP WATCH] Приложение открыто при подключении — туннель погаснет вместе с ним.");
+            _appSeenAlive = true;
         }
 
         private void StartAppWatch()
         {
             StopAppWatch();
-            _appSeenAlive = false;
             try
             {
                 _appWatch = new System.Threading.Timer(_ => AppWatchTick(), null, 0, AppWatchPeriodMs);
@@ -1546,8 +1540,8 @@ namespace VlessVpnTask
             if (System.Threading.Interlocked.Exchange(ref _appWatchBusy, 1) == 1) return;
             try
             {
-                var state = ProbeApp();
-                if (state == AppPresence.Alive)
+                var state = TunnelContract.ProbeLock(TunnelContract.AppLockName);
+                if (state == LockState.Held)
                 {
                     if (!_appSeenAlive)
                     {
@@ -1557,11 +1551,11 @@ namespace VlessVpnTask
                     return;
                 }
 
-                if (state == AppPresence.Gone && _appSeenAlive)
+                if (state == LockState.Free && _appSeenAlive)
                 {
-                    FileLog.Important("[APP WATCH] Приложение закрыто — отключаю туннель.");
+                    FileLog.Important("[APP WATCH] Приложение закрыто — прошу систему отключить профиль");
                     StopAppWatch();
-                    try { Disconnect(_channel); }
+                    try { EndSessionFromPlugin("приложение закрыто"); }
                     catch (Exception ex) { FileLog.Important($"[APP WATCH] Отключение не удалось: {ex.Message}"); }
                 }
             }
