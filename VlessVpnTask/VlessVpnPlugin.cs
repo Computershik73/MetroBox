@@ -514,7 +514,7 @@ namespace VlessVpnTask
             PublishState(TunnelContract.PhaseConnecting, "");
             FileLog.Important($"{SessionTag} connecting: '{_sessionName}' → {_sessionHost}");
 
-            ArmAppWatchAtConnect(restartOverLiveTun);
+            ResetAppWatchAtConnect(restartOverLiveTun);
 
             _channel = channel;
 
@@ -1585,12 +1585,16 @@ namespace VlessVpnTask
         // из центра уведомлений, вообще не открывая приложение, файл свободен с самого
         // начала, и гасить такой туннель было бы ошибкой.
         //
-        // Смотреть начинаем уже в начале Connect: пользователь набирает туннель из
-        // приложения, система открывает настройки, и закрыть приложение крестиком можно,
-        // ещё пока туннель поднимается. Если ждать первого тика после подъёма, такое
-        // закрытие оставалось незамеченным, и туннель жил сиротой. При повторном Connect
-        // поверх живого TUN (система переподключает сама) взвод не сбрасываем: это тот же
-        // сеанс, и приложение, которое мы уже видели, никуда не делось от переподключения.
+        // И видеть его живым надо, когда туннель УЖЕ поднят: первый тик наблюдения идёт
+        // сразу после подъёма. Одно время взвод делался ещё в начале Connect, и это гасило
+        // свежий туннель, если W10M выгружал приостановленное приложение, пока пользователь
+        // нажимал «Подключить» в настройках: процесс, убитый системой ради памяти, от
+        // закрытия крестиком не отличить. Цена нынешнего порядка — закрытие крестиком в те
+        // несколько секунд, пока туннель поднимается, не замечается. Такой туннель не
+        // мешает: следующий запуск приложения подхватит его при сверке, отключить его можно
+        // кнопкой. При повторном Connect поверх живого TUN (система переподключает сама)
+        // взвод не сбрасываем: это тот же сеанс, и приложение, которое мы уже видели,
+        // никуда не делось от переподключения.
         //
         // Закрытие приложения завершает сеанс через систему (EndSessionFromPlugin), а не
         // остановкой канала: после Stop() система тут же набирала профиль заново.
@@ -1600,20 +1604,26 @@ namespace VlessVpnTask
         private System.Threading.Timer _appWatch;
         private int _appWatchBusy;
         private volatile bool _appSeenAlive;
+        private volatile bool _appWatchFirstTick;   // следующий тик — первый после запуска наблюдения
 
-        // В начале Connect. Холодный старт начинает наблюдение с чистого листа.
-        private void ArmAppWatchAtConnect(bool restartOverLiveTun)
+        // В начале Connect. Холодный старт начинает наблюдение с чистого листа; взвод будет
+        // только после подъёма. Что видно о приложении сейчас, пишем в журнал: по нему
+        // отличают закрытие во время подключения от закрытия после.
+        private void ResetAppWatchAtConnect(bool restartOverLiveTun)
         {
             if (!restartOverLiveTun) _appSeenAlive = false;
-            if (TunnelContract.ProbeLock(TunnelContract.AppLockName) != LockState.Held) return;
-            if (!_appSeenAlive)
-                FileLog.Important("[APP WATCH] Приложение открыто при подключении — туннель погаснет вместе с ним.");
-            _appSeenAlive = true;
+            var app = TunnelContract.ProbeLock(TunnelContract.AppLockName);
+            string seen = app == LockState.Held ? "открыто" : app == LockState.Free ? "не запущено" : "не видно";
+            FileLog.Important($"[APP WATCH] При подключении приложение {seen}"
+                              + (_appSeenAlive
+                                  ? " — наблюдение уже взведено: это переподключение того же сеанса."
+                                  : " — взведу наблюдение, только если увижу его после подъёма туннеля."));
         }
 
         private void StartAppWatch()
         {
             StopAppWatch();
+            _appWatchFirstTick = true;
             try
             {
                 _appWatch = new System.Threading.Timer(_ => AppWatchTick(), null, 0, AppWatchPeriodMs);
@@ -1635,13 +1645,22 @@ namespace VlessVpnTask
             try
             {
                 var state = TunnelContract.ProbeLock(TunnelContract.AppLockName);
+                bool firstTick = _appWatchFirstTick;
+                _appWatchFirstTick = false;
+
                 if (state == LockState.Held)
                 {
                     if (!_appSeenAlive)
                     {
                         _appSeenAlive = true;
-                        FileLog.Important("[APP WATCH] Приложение открыто — туннель погаснет вместе с ним.");
+                        FileLog.Important("[APP WATCH] Приложение открыто при поднятом туннеле — туннель погаснет вместе с ним.");
                     }
+                    return;
+                }
+
+                if (state == LockState.Free && !_appSeenAlive && firstTick)
+                {
+                    FileLog.Important("[APP WATCH] Туннель поднят, а приложения нет (его не открывали, выгрузила система или закрыли, пока туннель поднимался) — наблюдение не взвожу.");
                     return;
                 }
 
