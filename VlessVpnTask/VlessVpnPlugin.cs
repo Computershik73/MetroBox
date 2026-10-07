@@ -202,23 +202,165 @@ namespace VlessVpnTask
         internal static int ConnectInFlight;
         internal static int ConnectsFinished;
 
+        // ===================== учёт подключения =====================
+        //
+        // Connect выполняется синхронно на потоке платформы, и пока он не вернулся,
+        // система не передаёт плагину ни Disconnect, ни новый Connect. 7 октября он шёл
+        // 38 с: приложение за это время успело получить «Ok» на отключение профиля и
+        // открыть настройки, а процесс всё ещё дозванивался до прежнего сервера. Поэтому:
+        //  - у Connect общий бюджет 25 с (меньше нельзя: AmneziaWG с тремя попытками
+        //    рукопожатия по 5 с в него едва укладывается);
+        //  - пока он идёт, раз в 250 мс смотрим флаг отмены от приложения: s_AbortAt
+        //    позже начала этого Connect значит «брось, пользователь передумал»;
+        //  - выход из Connect всегда попадает в журнал с длительностью и исходом.
+
+        private const int ConnectBudgetMs = 25000;
+        private const int AbortPollMs = 250;
+
+        private System.Threading.CancellationTokenSource _connectCts;
+        private System.Threading.Timer _abortPoll;
+        private DateTime _connectStartedUtc;
+
+        // Connect отменён приложением (флагом s_AbortAt) или Disconnect пришёл посреди него.
+        private volatile bool _connectAborted;
+
+        // Чей это сеанс — для журнала и для s_State, по которому приложение судит о туннеле.
+        private int _sid;
+        private string _origin = "";
+        private string _sessionHost = "";
+        private string _sessionName = "";
+
         public void Connect(VpnChannel channel)
         {
             System.Threading.Interlocked.Increment(ref ConnectInFlight);
+            var sw = Stopwatch.StartNew();
+            _connectStartedUtc = DateTime.UtcNow;
+            _connectAborted = false;
+
+            // Прежний Connect, если он вдруг ещё идёт, новому только мешает: отменяем его.
+            var cts = new System.Threading.CancellationTokenSource(ConnectBudgetMs);
+            var previous = System.Threading.Interlocked.Exchange(ref _connectCts, cts);
+            try { previous?.Cancel(); } catch { }
+            StartAbortPoll(cts, _connectStartedUtc.Ticks);
+
             try
             {
-                ConnectCore(channel);
+                ConnectCore(channel, cts.Token);
             }
             finally
             {
+                StopAbortPoll();
+                // CTS не освобождаем: на его токен могут быть подписаны брошенные операции
+                // (DNS, попытки рукопожатия), и Dispose под ними дал бы ObjectDisposedException.
+                System.Threading.Interlocked.CompareExchange(ref _connectCts, null, cts);
+
+                string outcome = _connectAborted ? "aborted" : IsConnected ? "up" : "failed";
                 System.Threading.Interlocked.Decrement(ref ConnectInFlight);
                 System.Threading.Interlocked.Increment(ref ConnectsFinished);
+                FileLog.Important($"[VPN PLUGIN] Connect() вернул управление за {sw.ElapsedMilliseconds} мс: {outcome}");
             }
         }
 
-        private void ConnectCore(VpnChannel channel)
+        private void StartAbortPoll(System.Threading.CancellationTokenSource cts, long startedTicks)
+        {
+            StopAbortPoll();
+            try
+            {
+                _abortPoll = new System.Threading.Timer(_ =>
+                {
+                    if (cts.IsCancellationRequested) return;
+                    if (TunnelContract.ReadAbortAtTicks() <= startedTicks) return;
+                    _connectAborted = true;
+                    FileLog.Important("[ABORT] отмена по просьбе приложения");
+                    try { cts.Cancel(); } catch { }
+                }, null, AbortPollMs, AbortPollMs);
+            }
+            catch (Exception ex) { FileLog.Important($"[ABORT] Не удалось завести опрос флага отмены: {ex.Message}"); }
+        }
+
+        private void StopAbortPoll()
+        {
+            var t = _abortPoll;
+            _abortPoll = null;
+            try { t?.Dispose(); } catch { }
+        }
+
+        // Точка проверки между этапами Connect: отменённое или просроченное подключение
+        // дальше не идёт. Текст исключения уходит пользователю в TerminateConnection.
+        private void ThrowIfConnectCancelled(System.Threading.CancellationToken ct)
+        {
+            if (!ct.IsCancellationRequested) return;
+            throw new Exception(_connectAborted
+                ? "Подключение отменено приложением."
+                : $"Подключение не уложилось в {ConnectBudgetMs / 1000} с.");
+        }
+
+        // Сколько бюджета Connect осталось, мс (не меньше нуля).
+        private int RemainingBudgetMs()
+        {
+            double left = ConnectBudgetMs - (DateTime.UtcNow - _connectStartedUtc).TotalMilliseconds;
+            return left <= 0 ? 0 : (int)left;
+        }
+
+        private void PublishState(string phase, string why)
+        {
+            TunnelContract.WriteState(new TunnelState
+            {
+                Sid = _sid,
+                Gen = System.Threading.Volatile.Read(ref ConnectGeneration),
+                Pid = TunnelContract.CurrentProcessId(),
+                Phase = phase,
+                Why = why ?? "",
+                Host = _sessionHost ?? "",
+                Name = _sessionName ?? "",
+                Origin = _origin ?? "",
+            });
+        }
+
+        private string SessionTag => $"[SESSION sid={_sid} origin={_origin}]";
+
+        private const int ReviveGuardSeconds = 10;
+
+        private void RefuseRevive(VpnChannel channel, double secondsAgo)
+        {
+            string why = "MetroBox только что сам отключил этот туннель, повторное подключение отклонено. Подключитесь снова из приложения.";
+            FileLog.Important($"[END] Connect через {secondsAgo:0.0} с после отключения по закрытию приложения — отказываю");
+
+            // Канал — из ПАРАМЕТРА: поле _channel ещё от прошлого сеанса.
+            try
+            {
+                channel.SetErrorMessage(why);
+                FileLog.Important("[END] SetErrorMessage: отправлено.");
+            }
+            catch (Exception ex) { FileLog.Important($"[END] SetErrorMessage не удался: {ex.Message}"); }
+            try
+            {
+                channel.TerminateConnection(why);
+                FileLog.Important("[END] TerminateConnection: отправлено.");
+            }
+            catch (Exception ex) { FileLog.Important($"[END] TerminateConnection не удался: {ex.Message}"); }
+
+            PublishState(TunnelContract.PhaseFailed, "отказ: повторный набор после закрытия приложения");
+            VpnBackgroundTask.RequestExit("отказ в повторном наборе");
+        }
+
+        private void ConnectCore(VpnChannel channel, System.Threading.CancellationToken ct)
         {
             FileLog.W("[VPN PLUGIN] Connect() запущен.");
+
+            // Кто набрал это подключение: приложение (свежий номер набора) или система
+            // (центр уведомлений, повторный набор). Только для журнала и подписей.
+            int sid;
+            bool fromApp = TunnelContract.ConsumeDial(out sid);
+            _sid = sid;
+            _origin = fromApp ? "app" : "system";
+            try
+            {
+                var values = ApplicationData.Current.LocalSettings.Values;
+                _sessionHost = (values["v_Address"] as string) ?? "";
+                _sessionName = (values["v_Name"] as string) ?? "";
+            }
+            catch { _sessionHost = ""; _sessionName = ""; }
 
             // Жалоба от прошлой сессии не должна висеть в UI поверх нового подключения.
             NetDiag.ClearError();
@@ -255,6 +397,31 @@ namespace VlessVpnTask
             // от холодного старта важно — при нём DNS спрашивать бесполезно.
             bool restartOverLiveTun = staleNat != null || staleAwg != null;
             try { H2MuxRegistry.Reset(); } catch { }
+
+            // Защита от воскрешения. Плагин сам гасит сеанс, когда закрыли приложение, и
+            // если система не прислала Disconnect, останавливает канал сам. По образцу
+            // Microsoft такая остановка заставляет систему тут же набрать профиль заново —
+            // и туннель, который пользователь закрыл вместе с приложением, вернулся бы
+            // сиротой, без приложения. Поэтому системный Connect вскоре после такого конца
+            // отклоняем. Набор из приложения — воля пользователя, его не трогаем.
+            // Проверка стоит после остановки старого движка: отказ не должен оставить
+            // работать движок прошлого сеанса.
+            if (!fromApp)
+            {
+                long endAt = TunnelContract.ReadEndRequestedAtTicks();
+                if (endAt > 0)
+                {
+                    double ago = (DateTime.UtcNow - new DateTime(endAt, DateTimeKind.Utc)).TotalSeconds;
+                    if (ago >= 0 && ago < ReviveGuardSeconds)
+                    {
+                        RefuseRevive(channel, ago);
+                        return;
+                    }
+                }
+            }
+
+            PublishState(TunnelContract.PhaseConnecting, "");
+            FileLog.Important($"{SessionTag} connecting: '{_sessionName}' → {_sessionHost}");
 
             _channel = channel;
 
@@ -320,7 +487,7 @@ namespace VlessVpnTask
                                 (_config.Type ?? "").ToLowerInvariant() == "wireguard");
                 if (wantAwg)
                 {
-                    ConnectAmneziaWg(awgText);
+                    ConnectAmneziaWg(awgText, ct);
                     return;
                 }
 
@@ -388,6 +555,7 @@ namespace VlessVpnTask
                         }
                     }
                 }
+                ThrowIfConnectCancelled(ct);
 
                 // === РАБОЧИЙ КОМПЛЕКТ TUN-ИНТЕРФЕЙСА ===
                 var ipv4List = new List<HostName> { new HostName("11.16.1.1") };
@@ -542,6 +710,7 @@ namespace VlessVpnTask
                     FileLog.Important("[VPN PLUGIN] DIRECT-режим (xhttp без mux): соединения открываются по требованию, пред-канал не нужен.");
                 }
 
+                ThrowIfConnectCancelled(ct);
                 _channel.StartWithMainTransport(
                     ipv4List, ipv6List, null, routes, dnsAssignment,
                     1400, 1400, true, _dummyTransport);
@@ -710,12 +879,15 @@ namespace VlessVpnTask
         // Подъём AmneziaWG. Отличия от VLESS-пути: адрес TUN и DNS берутся из .conf,
         // FakeDns не нужен (DNS-пакеты идут в туннель как обычный IP-трафик), а хендшейк
         // делается ДО StartWithMainTransport — чтобы не поднимать TUN, если сервер недоступен.
-        private void ConnectAmneziaWg(string confText)
+        private void ConnectAmneziaWg(string confText, System.Threading.CancellationToken ct)
         {
             string reason;
             _awgConfig = AwgConfig.Parse(confText, out reason);
             if (_awgConfig == null)
                 throw new Exception("Конфиг AmneziaWG некорректен: " + reason);
+
+            // Сервер AmneziaWG — endpoint из .conf; в s_State пишем его.
+            if (!string.IsNullOrEmpty(_awgConfig.EndpointHost)) _sessionHost = _awgConfig.EndpointHost;
 
             FileLog.Important($"[AWG] Профиль: endpoint={_awgConfig.EndpointHost}:{_awgConfig.EndpointPort}, " +
                               $"MTU={_awgConfig.Mtu}, Jc={_awgConfig.Jc}, Jmin={_awgConfig.Jmin}, Jmax={_awgConfig.Jmax}, " +
@@ -738,6 +910,7 @@ namespace VlessVpnTask
             if (string.IsNullOrEmpty(ServerIp))
                 throw new Exception("Не удалось разрешить адрес endpoint для AmneziaWG.");
             FileLog.Important($"[AWG] IP сервера: {ServerIp}");
+            ThrowIfConnectCancelled(ct);
 
             string tunIp = _awgConfig.FirstIpv4Address();
             if (string.IsNullOrEmpty(tunIp))
@@ -802,6 +975,13 @@ namespace VlessVpnTask
             if (!engine.StartAsync(ServerIp).GetAwaiter().GetResult())
                 throw new Exception("Хендшейк AmneziaWG не удался (проверьте ключи, endpoint и параметры обфускации).");
 
+            // Отменённый после рукопожатия туннель гасим здесь же: в _awgEngine он ещё не
+            // записан, и Disconnect о нём не узнал бы.
+            if (ct.IsCancellationRequested)
+            {
+                try { engine.SignalStop(); } catch { }
+                ThrowIfConnectCancelled(ct);
+            }
             _awgEngine = engine;
 
             _channel.StartWithMainTransport(
