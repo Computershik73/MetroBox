@@ -178,7 +178,11 @@ namespace VlessVpnTask
         private DatagramSocket _dummyTrigger;
         private DataWriter _triggerWriter;
 
-        private bool _disconnected = false;
+        private volatile bool _disconnected = false;
+
+        // Согласует объявление сеанса поднятым (конец Connect) с Disconnect и уборкой после
+        // неудачи: они приходят с разных потоков.
+        private readonly object _stateLock = new object();
         private volatile AwgEngine _awgEngine;   // AmneziaWG: работает вместо _natEngine
         private AwgConfig _awgConfig;
         private bool _netWatchActive;
@@ -408,6 +412,10 @@ namespace VlessVpnTask
         {
             string why = "MetroBox только что сам отключил этот туннель, повторное подключение отклонено. Подключитесь снова из приложения.";
             FileLog.Important($"[END] Connect через {secondsAgo:0.0} с после отключения по закрытию приложения — отказываю");
+
+            // Если это повторный набор поверх ещё не убранного сеанса, его остатки (петля,
+            // таймеры, слежение за сетью) убираем: отказанный сеанс жить не должен.
+            CleanupSession();
 
             // Канал — из ПАРАМЕТРА: поле _channel ещё от прошлого сеанса.
             try
@@ -710,22 +718,102 @@ namespace VlessVpnTask
                     1400, 1400, true, _dummyTransport);
 
                 FileLog.W("[VPN PLUGIN] TUN СЕТЬ ЗАПУЩЕНА СИСТЕМОЙ!");
-                IsConnected = true;
-                SetTunnelUp(true);
-                StartWatchdog();
-                StartAppWatch();
-                PublishTile();
+                MarkUp(true);
             }
             catch (Exception ex)
             {
-                FileLog.W($"[VPN PLUGIN ERROR] {ex.Message}");
+                FailConnect(channel, ex.Message, restartOverLiveTun);
+            }
+        }
+
+        // Объявить сеанс поднятым — под замком, согласованно с Disconnect. Если пока TUN
+        // поднимался, приложение отменило подключение или пришёл Disconnect, «up» не
+        // публикуем: раньше в таком случае v_TunnelUp, таймеры и плитка «подключено»
+        // появлялись уже ПОСЛЕ разрыва, и приложение видело живой туннель, которого нет.
+        // Канал система к этому моменту уже запустила, поэтому отменённый сеанс завершаем
+        // её же путём — отключением профиля.
+        private bool MarkUp(bool withWatchdog)
+        {
+            bool cancelled;
+            lock (_stateLock)
+            {
+                cancelled = _connectAborted || _disconnected;
+                // Для системы канал поднят, даже если сеанс отменён: процесс должен дожить
+                // до её Disconnect, а правило выхода смотрит на IsConnected.
+                IsConnected = !_disconnected;
+            }
+
+            if (cancelled)
+            {
+                FileLog.Important($"{SessionTag} TUN поднят, но подключение уже отменено — «up» не публикую, завершаю сеанс.");
+                EndSessionFromPlugin("отмена из приложения");
+                return false;
+            }
+
+            SetTunnelUp(true);
+            if (withWatchdog) StartWatchdog();
+            StartAppWatch();
+            PublishTile();
+            PublishState(TunnelContract.PhaseUp, "");
+            FileLog.Important($"{SessionTag} up");
+            return true;
+        }
+
+        // Connect не удался. Раньше отсюда звался Disconnect(_channel): он останавливал
+        // канал и поднимал событие отключения, то есть назначал выход процесса, пока вызов
+        // платформы ещё стоял на стеке. Только после этого шёл TerminateConnection — без
+        // try/catch, после остановки канала и по полю _channel, которое повторный Connect
+        // мог уже переписать. Теперь:
+        //  - ресурсы сеанса освобождаются без Stop() и без события отключения;
+        //  - причина уходит в s_State и пользователю (SetErrorMessage);
+        //  - первое подключение завершается штатно — TerminateConnection на канале из
+        //    ПАРАМЕТРА; при повторном Connect поверх живого TUN документация
+        //    TerminateConnection не велит, там старый канал ещё поднят — просим систему
+        //    отключить профиль;
+        //  - выход процесса просим в самом конце; правило выхода дождётся, пока Connect
+        //    вернёт управление.
+        private void FailConnect(VpnChannel channel, string why, bool restartOverLiveTun)
+        {
+            FileLog.Important($"[VPN PLUGIN ERROR] {why}");
+            CleanupSession();
+            PublishState(TunnelContract.PhaseFailed, why);
+            FileLog.Important($"{SessionTag} failed: {why}");
+
+            try
+            {
+                channel.SetErrorMessage(why);
+                FileLog.Important("[VPN PLUGIN] SetErrorMessage: отправлено.");
+            }
+            catch (Exception ex) { FileLog.Important($"[VPN PLUGIN] SetErrorMessage не удался: {ex.Message}"); }
+
+            if (!restartOverLiveTun)
+            {
                 try
                 {
-                    Disconnect(_channel);
+                    channel.TerminateConnection(why);
+                    FileLog.Important("[VPN PLUGIN] TerminateConnection: отправлено.");
                 }
-                catch { }
-                _channel.TerminateConnection(ex.Message);
+                catch (Exception ex) { FileLog.Important($"[VPN PLUGIN] TerminateConnection не удался: {ex.Message}"); }
             }
+            else
+            {
+                EndSessionFromPlugin(why);
+            }
+
+            VpnBackgroundTask.RequestExit("подключение не удалось");
+        }
+
+        // Disconnect без Stop() и без события отключения — для неудавшегося Connect.
+        private void CleanupSession()
+        {
+            lock (_stateLock)
+            {
+                if (_disconnected) return;
+                _disconnected = true;
+            }
+            FileLog.Important("[VPN PLUGIN] Connect не удался: освобождаю ресурсы сеанса (канал не трогаю).");
+            ReleaseSessionResources();
+            IsConnected = false;
         }
 
         public void Disconnect(VpnChannel channel)
@@ -734,11 +822,29 @@ namespace VlessVpnTask
             // запасной путь с остановкой канала больше не нужен.
             try { _endSignal?.TrySetResult(true); } catch { }
 
-            if (_disconnected) { try { channel?.Stop(); } catch { } return; }
-            _disconnected = true;
-            SetTunnelUp(false);
+            bool reentrant;
+            lock (_stateLock)
+            {
+                reentrant = _disconnected;
+                _disconnected = true;
+            }
+            if (reentrant) { try { channel?.Stop(); } catch { } return; }
 
             FileLog.Important("[VPN PLUGIN] Disconnect: освобождаю ресурсы...");
+            ReleaseSessionResources();
+
+            try { channel?.Stop(); } catch { }
+
+            IsConnected = false;
+            try { Disconnected?.Invoke(); } catch { }
+            FileLog.Important("[VPN PLUGIN] Disconnect: ресурсы освобождены.");
+        }
+
+        // Всё, что держит сеанс, кроме самого канала: общая часть Disconnect и уборки
+        // после неудавшегося Connect.
+        private void ReleaseSessionResources()
+        {
+            SetTunnelUp(false);
             try { LiveTile.ShowDisconnected(); } catch { }
 
             // Снимаем слежение за сетью раньше всего: иначе события, прилетающие уже во
@@ -761,12 +867,6 @@ namespace VlessVpnTask
             _dummyTransport = null;
             try { _dummyTrigger?.Dispose(); } catch { }
             _dummyTrigger = null;
-
-            try { channel?.Stop(); } catch { }
-
-            IsConnected = false;
-            try { Disconnected?.Invoke(); } catch { }
-            FileLog.Important("[VPN PLUGIN] Disconnect: ресурсы освобождены.");
         }
 
         // ===================== плагин сам завершает сеанс =====================
@@ -1132,11 +1232,10 @@ namespace VlessVpnTask
                 ipv4List, null, null, routes, dnsAssignment,
                 _awgConfig.Mtu, (uint)_awgConfig.Mtu, false, _dummyTransport);
 
-            IsConnected = true;
-            SetTunnelUp(true);
-            StartAppWatch();
-            PublishTile();
             FileLog.Important($"[AWG] TUN поднят: адрес {tunIp}, MTU {_awgConfig.Mtu}, DNS {string.Join(",", _awgConfig.Dns)}");
+
+            // AmneziaWG держит себя сам (keepalive и рехендшейк), сторож ему не нужен.
+            MarkUp(false);
         }
 
         // Живая плитка: имя профиля + чем и куда подключились.
