@@ -64,6 +64,7 @@ namespace VlessVpnTask
         private const string ConsumedSidKey = "s_ConsumedSid";
         private const string EndRequestedAtKey = "s_EndRequestedAt";
         private const string LockPidKey = "s_LockPid";
+        private const string LockAtKey = "s_LockAt";
         private const string IpCacheKey = "v_IpCache";
 
         // Кэш адреса до 1.4.0.5: один адрес на всех и имя, для которого он разрешён.
@@ -126,7 +127,21 @@ namespace VlessVpnTask
         // Сравнив Pid записи с владельцем замка, приложение видит, что запись чужая.
         internal static void WriteLockOwner(long pid)
         {
-            try { Settings[LockPidKey] = pid; } catch { }
+            try
+            {
+                Settings[LockAtKey] = DateTime.UtcNow.Ticks;
+                Settings[LockPidKey] = pid;
+            }
+            catch { }
+        }
+
+        // Когда (UTC) владелец замка его занял. Запись s_State с чужим номером процесса,
+        // сделанная ПОСЛЕ этого, — не от прежнего процесса, а от нового, который ещё ждёт
+        // замок: такой процесс уже публикует свой сеанс, хотя замком пока владеет старый.
+        // 0 — неизвестно.
+        public static long ReadLockOwnerSinceTicks()
+        {
+            try { return (Settings[LockAtKey] as long?) ?? 0; } catch { return 0; }
         }
 
         // 0 — неизвестно: не записан, или номер процесса узнать не удалось.

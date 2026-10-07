@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Text;
 using System.Threading.Tasks;
@@ -59,8 +59,16 @@ namespace VlessApp
         // туннель. Номер владельца или записи неизвестен (0) — судим по записи, как раньше.
         public static bool IsPreviousProcessRecord(LockState lockState, TunnelState state, long lockOwnerPid)
         {
-            return lockState == LockState.Held && lockOwnerPid != 0 &&
-                   state != null && state.Pid != 0 && state.Pid != lockOwnerPid;
+            if (!(lockState == LockState.Held && lockOwnerPid != 0 &&
+                  state != null && state.Pid != 0 && state.Pid != lockOwnerPid))
+                return false;
+
+            // Чужой номер бывает и у записи НОВЕЕ владельца: новый процесс туннеля, который
+            // ещё ждёт замок (его держит доживающий старый), уже ведёт свой сеанс. Такая
+            // запись — настоящая, судить по ней нужно по фазе. Прежней считаем только
+            // запись, сделанную раньше, чем владелец занял замок.
+            long since = TunnelContract.ReadLockOwnerSinceTicks();
+            return since == 0 || state.AtUtcTicks < since;
         }
 
         // Состояние туннеля по замку его процесса и сеансу, который плагин публикует сам.

@@ -303,6 +303,7 @@ namespace VlessVpnTask
         // ещё жив прежний процесс туннеля. Тогда повторяем каждые 500 мс, пока не займём.
 
         private static readonly object _lockGate = new object();
+        internal static bool HoldsPluginLock => _pluginLock != null;
         private static System.IO.FileStream _pluginLock;      // не закрывается никогда
         private static System.Threading.Timer _lockRetry;
         private static int _lockAttempts;

@@ -426,11 +426,22 @@ namespace VlessVpnTask
         private void PublishState(string phase, string why)
         {
             _publishedPhase = phase ?? "";
+
+            // Владельца замка пишут один раз, сразу после захвата, и сбой той записи молча
+            // проглатывается. Тогда в s_LockPid навсегда оставался номер прежнего процесса, и
+            // приложение принимало каждую запись этого процесса за чужую: живой туннель так
+            // и висел «подключением». Каждая публикация заодно чинит владельца.
+            long pid = TunnelContract.CurrentProcessId();
+            if (pid != 0 && VpnBackgroundTask.HoldsPluginLock && TunnelContract.ReadLockOwnerPid() != pid)
+            {
+                TunnelContract.WriteLockOwner(pid);
+                FileLog.Important($"[LOCK] владелец замка в настройках был неверен — записал pid {pid}");
+            }
             TunnelContract.WriteState(new TunnelState
             {
                 Sid = _sid,
                 Gen = System.Threading.Volatile.Read(ref ConnectGeneration),
-                Pid = TunnelContract.CurrentProcessId(),
+                Pid = pid,
                 Phase = phase,
                 Why = why ?? "",
                 Host = _sessionHost ?? "",
