@@ -150,6 +150,12 @@ namespace VlessApp
         private TimeSpan _activeTime;
         private bool _isConnected = false;
         private bool _isCheckingStatus = false;
+
+        // Идёт поток кнопки питания (подключение, отключение) или сверка при запуске.
+        // Пока он идёт, повторные нажатия не принимаются, а опрос состояния не трогает
+        // интерфейс и не закрывает приложение посреди потока.
+        private bool _flowBusy = false;
+
         private VlessProfile _selectedProfile = null;
         private IVpnProfile _cachedProfile = null;
 
@@ -212,7 +218,9 @@ namespace VlessApp
 
         private async void StatusTimer_Tick(object sender, object e)
         {
-            if (_isCheckingStatus) return;
+            // Во время потока кнопки интерфейс принадлежит ему. Опрос, увидевший посреди
+            // подключения «Отключён», закрыл бы приложение, не дав потоку закончиться.
+            if (_isCheckingStatus || _flowBusy) return;
             _isCheckingStatus = true;
             try
             {
@@ -468,7 +476,50 @@ namespace VlessApp
             Application.Current.Exit();
         }
 
+        // Кнопка питания. 7 октября три нажатия за пять секунд дали три параллельных потока
+        // подключения: каждый отключал профили, писал настройки и открывал настройки VPN, а
+        // гасла кнопка только в ветке отключения. Теперь, пока идёт поток (подключение,
+        // отключение или сверка при запуске), нажатия не принимаются, и кнопка погашена в
+        // обеих ветках до самого конца.
         private async void ConnectBtn_Click(object sender, RoutedEventArgs e)
+        {
+            if (_flowBusy) return;
+            _flowBusy = true;
+            ConnectBtn.IsEnabled = false;
+            try
+            {
+                await ConnectOrDisconnectAsync();
+            }
+            catch (Exception ex)
+            {
+                // Раньше такое исключение роняло приложение целиком (async void), и
+                // причина оставалась только в системном журнале.
+                AppLog.W("  СБОЙ: " + ex);
+                StatusText.Text = "Ошибка: " + ex.Message;
+            }
+            finally
+            {
+                RestoreConnectBtnText();
+                ConnectBtn.IsEnabled = true;
+                _flowBusy = false;
+            }
+        }
+
+        // Ход долгого ожидания. Строка состояния в разметке скрыта (StatusText Collapsed —
+        // внешний вид как у Happ), поэтому коротко дублируем его на самой кнопке: погашенная
+        // кнопка без единого слова — ровно то, из-за чего её жали по три раза.
+        private void ShowProgress(string status, string onButton)
+        {
+            StatusText.Text = status;
+            ConnectBtnText.Text = onButton;
+        }
+
+        private void RestoreConnectBtnText()
+        {
+            ConnectBtnText.Text = _isConnected ? "ПОДКЛЮЧЕН" : "ПОДКЛЮЧИТЬ";
+        }
+
+        private async Task ConnectOrDisconnectAsync()
         {
             if (_isConnected)
             {
@@ -612,16 +663,86 @@ namespace VlessApp
                     return;
                 }
 
-                IsRedirectingToSettings = true;
-                AppLog.W("  настройки записаны, туннель поднимает фоновая задача (дальше — vpnlog.txt)");
-                _vpnManager.WriteSettings(_selectedProfile);
-
+                // Порядок здесь главное. Раньше настройки нового сервера писались ДО
+                // отключения прежнего сеанса, а настройки VPN открывались через 700 мс
+                // после ответа системы. Умирающий сеанс или повторный набор системой
+                // подхватывали новые v_* и шли уже не туда, а «Подключить» в настройках
+                // попадало в процесс, который ещё не завершился. Теперь: отключить свои
+                // профили, дождаться, пока процесс прежнего туннеля действительно уйдёт,
+                // и только потом писать настройки и номер набора.
+                ShowProgress("Отключаю прежний туннель…", "ПОДОЖДИТЕ…");
                 await _vpnManager.DisconnectOwnProfilesAsync();
-                await Task.Delay(700);
 
+                if (TunnelClient.ProbePlugin() == VlessVpnTask.LockState.Unknown)
+                {
+                    // Замок не читается — дождаться ухода нечем. Остаётся прежняя пауза.
+                    AppLog.W("  замок процесса туннеля не читается — пауза 700 мс, как раньше");
+                    await Task.Delay(700);
+                }
+                else if (!await TunnelClient.WaitPluginGoneAsync(PreviousTunnelWait, s =>
+                             ShowProgress($"Жду завершения прежнего туннеля… {s} с", $"ЖДУ… {s} С")))
+                {
+                    if (!await AskOpenSettingsAnywayAsync())
+                    {
+                        StatusText.Text = "Подключение отменено.";
+                        return;
+                    }
+                }
+
+                _vpnManager.WriteSettings(_selectedProfile);
+                AppLog.W("  настройки записаны, туннель поднимает фоновая задача (дальше — vpnlog.txt)");
+
+                // Номер набора пишется последним, после всех v_*: плагин, увидевший новый
+                // номер, видит и настройки, к которым он относится. По нему же в vpnlog
+                // видно, какой Connect набран отсюда, а какой — системой.
+                int sid = VlessVpnTask.TunnelContract.BeginDial();
+                AppLog.W($"  открываю настройки VPN (sid={sid})");
+
+                IsRedirectingToSettings = true;
                 StatusText.Text = "Настройки применены...";
                 await Windows.System.Launcher.LaunchUriAsync(new Uri("ms-settings:network-vpn"));
             }
+        }
+
+        // Сколько ждать ухода процесса прежнего туннеля перед набором. Плагин ограничивает
+        // свой Connect 25 секундами; ещё несколько — на разбор и выход.
+        private static readonly TimeSpan PreviousTunnelWait = TimeSpan.FromSeconds(30);
+
+        // Процесс прежнего туннеля не ушёл за отведённое время. Открывать настройки молча
+        // нельзя: «Подключить» там почти наверняка закончится ошибкой 691, и пользователь
+        // не узнает почему. Решает он сам; выбор пишем в журнал.
+        private async Task<bool> AskOpenSettingsAnywayAsync()
+        {
+            var dialog = new ContentDialog
+            {
+                Title = "Прежний туннель не завершился",
+                Content = $"Процесс прежнего подключения всё ещё работает и не закрылся за {(int)PreviousTunnelWait.TotalSeconds} секунд.\n\n" +
+                          "Если открыть настройки VPN сейчас, подключение, скорее всего, не состоится — " +
+                          "система покажет ошибку 691. Лучше подождать немного и нажать кнопку ещё раз.",
+                // Только Primary/Secondary: CloseButtonText появился лишь в 15063, а
+                // минимальная версия пакета — 14393.
+                PrimaryButtonText = "Открыть настройки всё равно",
+                SecondaryButtonText = "Отмена"
+            };
+
+            ContentDialogResult choice;
+            try
+            {
+                choice = await dialog.ShowAsync();
+            }
+            catch (Exception ex)
+            {
+                // Второй диалог поверх уже открытого система не показывает, а бросает
+                // исключение. Без ответа пользователя настройки не открываем.
+                AppLog.W("  диалог «прежний туннель не завершился» не показан: " + ex.Message);
+                choice = ContentDialogResult.None;
+            }
+
+            bool anyway = choice == ContentDialogResult.Primary;
+            AppLog.W(anyway
+                ? "  пользователь выбрал «Открыть настройки всё равно»"
+                : "  пользователь отменил подключение");
+            return anyway;
         }
 
         private async Task ShowNoProfileDialogAsync()
