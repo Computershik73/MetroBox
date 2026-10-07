@@ -1,6 +1,8 @@
 using System;
 using System.Diagnostics;
+using System.Text;
 using System.Threading.Tasks;
+using Windows.Networking.Vpn;
 using VlessVpnTask;
 
 namespace VlessApp
@@ -30,6 +32,54 @@ namespace VlessApp
         public static LockState ProbePlugin()
         {
             return TunnelContract.ProbeLock(TunnelContract.PluginLockName);
+        }
+
+        public static bool IsPhase(TunnelState state, string phase)
+        {
+            return state != null && string.Equals(state.Phase, phase, StringComparison.Ordinal);
+        }
+
+        // Сколько прошло с последней записи сеанса. Без записи — бесконечно давно.
+        public static TimeSpan AgeOf(TunnelState state)
+        {
+            if (state == null || state.AtUtcTicks <= 0) return TimeSpan.MaxValue;
+            try { return DateTime.UtcNow - new DateTime(state.AtUtcTicks, DateTimeKind.Utc); }
+            catch { return TimeSpan.MaxValue; }
+        }
+
+        // Состояние туннеля по замку его процесса и сеансу, который плагин публикует сам.
+        //   замок свободен            → Disconnected: процесса нет, что бы ни лежало в s_State;
+        //   занят, фаза up            → Connected;
+        //   занят, фаза connecting    → Connecting (в том числе повторный набор системой
+        //                               поверх живого туннеля — это не обрыв);
+        //   занят, фаза down/failed   → Disconnecting: сеанс кончился, процесс доделывает выход;
+        //   занят, сеанса не видно    → Connecting: процесс запущен, но до Connect не дошёл.
+        // Unknown сюда не передают: по нему ничего не решаем, вызывающий откатывается к
+        // прежнему опросу профиля.
+        public static VpnManagementConnectionStatus StatusOf(LockState lockState, TunnelState state)
+        {
+            if (lockState != LockState.Held) return VpnManagementConnectionStatus.Disconnected;
+            if (IsPhase(state, TunnelContract.PhaseUp)) return VpnManagementConnectionStatus.Connected;
+            if (IsPhase(state, TunnelContract.PhaseDown) || IsPhase(state, TunnelContract.PhaseFailed))
+                return VpnManagementConnectionStatus.Disconnecting;
+            return VpnManagementConnectionStatus.Connecting;
+        }
+
+        // Строка для журнала: что видно о туннеле. Номер процесса — чтобы сопоставить с
+        // [PROC] в vpnlog.txt, номер сеанса — с «открываю настройки VPN (sid=N)».
+        public static string Describe(LockState lockState, TunnelState state)
+        {
+            var sb = new StringBuilder();
+            sb.Append("замок ").Append(lockState);
+            if (state == null) return sb.Append(", сеанса нет").ToString();
+
+            sb.Append(", фаза ").Append(string.IsNullOrEmpty(state.Phase) ? "?" : state.Phase);
+            sb.Append(", sid=").Append(state.Sid);
+            if (!string.IsNullOrEmpty(state.Origin)) sb.Append(" (").Append(state.Origin).Append(')');
+            if (state.Pid != 0) sb.Append(", pid ").Append(state.Pid);
+            if (!string.IsNullOrEmpty(state.Name)) sb.Append(", '").Append(state.Name).Append('\'');
+            if (!string.IsNullOrEmpty(state.Why)) sb.Append(" — ").Append(state.Why);
+            return sb.ToString();
         }
 
         // Ждать, пока процесс туннеля завершится. true — его нет (и выдержана пауза после

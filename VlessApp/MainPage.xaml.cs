@@ -312,92 +312,145 @@ namespace VlessApp
                 : VpnManagementConnectionStatus.Disconnected;
         }
 
+        // Последняя записанная в журнал строка состояния туннеля. Раньше смена состояния в
+        // журнал не попадала вовсе, и по нему нельзя было понять, что видело приложение;
+        // теперь каждое изменение пишется один раз, а не на каждом тике.
+        private string _lastLoggedTunnelState;
+
+        private void LogTunnelState(string line)
+        {
+            if (line == _lastLoggedTunnelState) return;
+            _lastLoggedTunnelState = line;
+            AppLog.W("[ТУННЕЛЬ] состояние: " + line);
+        }
+
+        // Состояние туннеля для интерфейса. Главный источник — замок процесса туннеля и
+        // сеанс, который плагин публикует сам (TunnelContract). Прежний опрос смотрел на
+        // след адаптера и на ПЕРВЫЙ из наших профилей — у пользователя это bb, а
+        // подключается он через ffjfj, — и видел «Отключён» в любой миг, когда адаптера
+        // не было, в том числе посреди повторного набора системой. Прежний способ остался
+        // запасным: на случай, когда замок прочитать нельзя.
         private async Task CheckVpnStatusAsync()
         {
             try
             {
-                var mine = await GetProfileAsync();
-                if (mine != null && mine is VpnPlugInProfile plug)
+                var lockState = TunnelClient.ProbePlugin();
+                if (lockState == VlessVpnTask.LockState.Unknown)
                 {
-                    // Всё это — синхронные вызовы системы, и каждый из них умеет задуматься
-                    // на секунды, пока служба VPN занята разрывом. На потоке интерфейса это
-                    // выглядело как намертво зависшее приложение, поэтому спрашиваем в фоне
-                    // и со сроком: не ответили — оставляем прежнее состояние до следующего
-                    // тика, окно при этом живое.
-                    var ask = Task.Run(() => ReadVpnState(plug));
-                    if (await Task.WhenAny(ask, Task.Delay(3000)) != ask) return;
-
-                    VpnManagementConnectionStatus status = ask.Result;
-
-                    RefreshTransportWarning(status == VpnManagementConnectionStatus.Connected);
-
-                    if (status == VpnManagementConnectionStatus.Connected)
-                    {
-                        if (!_isConnected)
-                        {
-                            _isConnected = true;
-                            _activeTime = TimeSpan.Zero;
-                            _timer.Start();
-
-                            GlowRing1.BorderBrush = AccentBrush;
-                            GlowRing2.BorderBrush = AccentBrush;
-                            GlowRing1.Opacity = 0.15;
-                            GlowRing2.Opacity = 0.35;
-                            PowerIcon.Foreground = AccentBrush;
-
-                            TimeText.Visibility = Visibility.Visible;
-                            TimeText.Foreground = AccentBrush;
-
-                            ConnectBtnText.Text = "ПОДКЛЮЧЕН";
-                            ConnectBtnText.Foreground = AccentBrush;
-                            ConnectBtn.BorderBrush = AccentBrush;
-                            ConnectBtn.Background = this.Resources["ButtonGlowConnected"] as Brush;
-
-                            string connName = _selectedProfile != null ? _selectedProfile.Name : mine.ProfileName;
-                            StatusText.Text = $"Подключен (глобально): {connName}";
-                            CheckConnectionText.Text = "Проверить текущее подключение";
-
-                            UpdateLiveTileConnected(connName);
-                        }
-                    }
-                    else if (status == VpnManagementConnectionStatus.Connecting)
-                    {
-                        StatusText.Text = "Подключение в системе...";
-                    }
-                    else if (status == VpnManagementConnectionStatus.Disconnecting)
-                    {
-                        StatusText.Text = "Отключение в системе...";
-                    }
-                    else // Disconnected
-                    {
-                        // Плитку снимаем и здесь, а не только в Disconnect() плагина:
-                        // если процесс туннеля умер аварийно, его Disconnect не отработал
-                        // и плитка осталась бы висеть «подключено».
-                        VlessVpnTask.LiveTile.ShowDisconnected();
-
-                        if (_isConnected)
-                        {
-                            HardResetMainPage();
-                        }
-                    }
+                    await CheckVpnStatusByProfileAsync();
+                    return;
                 }
-                else
-                {
-                    VlessVpnTask.LiveTile.ShowDisconnected();
-                    RefreshTransportWarning(false);
 
-                    // Если профиль не найден в ОС и мы были подключены — сбрасываем кэш и перезапускаемся.
-                    // В штатном отключенном состоянии не сбрасываем кэш каждую секунду, чтобы не вызывать повторный поиск.
-                    if (_isConnected)
-                    {
-                        _cachedProfile = null;
-                        HardResetMainPage();
-                    }
-                }
+                var state = VlessVpnTask.TunnelContract.ReadState();
+                var status = TunnelClient.StatusOf(lockState, state);
+                LogTunnelState(status + " — " + TunnelClient.Describe(lockState, state));
+
+                // Имя — из сеанса: выбранная строка списка может быть уже не той, на
+                // которой стоит туннель (выбор во время сеанса применяется только при
+                // следующем подключении).
+                string connName = state != null && !string.IsNullOrEmpty(state.Name) ? state.Name
+                                : _selectedProfile != null ? _selectedProfile.Name
+                                : "VPN";
+                ApplyVpnStatus(status, connName, state != null ? state.Host : null);
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"[STATUS CHECK FAIL] {ex.Message}");
+            }
+        }
+
+        // Прежний опрос: состояние нашего профиля плюс след адаптера. Только когда замок
+        // процесса туннеля не читается.
+        private async Task CheckVpnStatusByProfileAsync()
+        {
+            var mine = await GetProfileAsync();
+            if (mine != null && mine is VpnPlugInProfile plug)
+            {
+                // Всё это — синхронные вызовы системы, и каждый из них умеет задуматься
+                // на секунды, пока служба VPN занята разрывом. На потоке интерфейса это
+                // выглядело как намертво зависшее приложение, поэтому спрашиваем в фоне
+                // и со сроком: не ответили — оставляем прежнее состояние до следующего
+                // тика, окно при этом живое.
+                var ask = Task.Run(() => ReadVpnState(plug));
+                if (await Task.WhenAny(ask, Task.Delay(3000)) != ask) return;
+
+                VpnManagementConnectionStatus status = ask.Result;
+                LogTunnelState(status + " — по профилю '" + mine.ProfileName + "' (замок не читается)");
+
+                string connName = _selectedProfile != null ? _selectedProfile.Name : mine.ProfileName;
+                ApplyVpnStatus(status, connName, null);
+            }
+            else
+            {
+                LogTunnelState("своего профиля нет (замок не читается)");
+                VlessVpnTask.LiveTile.ShowDisconnected();
+                RefreshTransportWarning(false);
+
+                // Если профиль не найден в ОС и мы были подключены — сбрасываем кэш и перезапускаемся.
+                // В штатном отключенном состоянии не сбрасываем кэш каждую секунду, чтобы не вызывать повторный поиск.
+                if (_isConnected)
+                {
+                    _cachedProfile = null;
+                    HardResetMainPage();
+                }
+            }
+        }
+
+        private void ApplyVpnStatus(VpnManagementConnectionStatus status, string connName, string host)
+        {
+            RefreshTransportWarning(status == VpnManagementConnectionStatus.Connected);
+
+            if (status == VpnManagementConnectionStatus.Connected)
+            {
+                if (!_isConnected)
+                {
+                    _isConnected = true;
+                    _activeTime = TimeSpan.Zero;
+                    _timer.Start();
+
+                    GlowRing1.BorderBrush = AccentBrush;
+                    GlowRing2.BorderBrush = AccentBrush;
+                    GlowRing1.Opacity = 0.15;
+                    GlowRing2.Opacity = 0.35;
+                    PowerIcon.Foreground = AccentBrush;
+
+                    TimeText.Visibility = Visibility.Visible;
+                    TimeText.Foreground = AccentBrush;
+
+                    ConnectBtnText.Text = "ПОДКЛЮЧЕН";
+                    ConnectBtnText.Foreground = AccentBrush;
+                    ConnectBtn.BorderBrush = AccentBrush;
+                    ConnectBtn.Background = this.Resources["ButtonGlowConnected"] as Brush;
+
+                    StatusText.Text = $"Подключен (глобально): {connName}";
+                    CheckConnectionText.Text = "Проверить текущее подключение";
+
+                    UpdateLiveTileConnected(connName, host);
+                }
+            }
+            else if (status == VpnManagementConnectionStatus.Connecting)
+            {
+                StatusText.Text = "Подключение в системе...";
+            }
+            else if (status == VpnManagementConnectionStatus.Disconnecting)
+            {
+                StatusText.Text = "Отключение в системе...";
+            }
+            else // Disconnected
+            {
+                // Плитку снимаем и здесь, а не только в Disconnect() плагина:
+                // если процесс туннеля умер аварийно, его Disconnect не отработал
+                // и плитка осталась бы висеть «подключено».
+                VlessVpnTask.LiveTile.ShowDisconnected();
+
+                // Пользователь ждёт, что приложение закрывается, когда VPN выключен — и
+                // кнопкой, и из настроек системы. По замку это переход «туннель работал →
+                // процесса туннеля больше нет», а не мелькнувшее состояние профиля.
+                if (_isConnected)
+                {
+                    AppLog.W("[ТУННЕЛЬ] туннель отключён — закрываю приложение");
+                    HardResetMainPage();
+                }
             }
         }
 
@@ -440,18 +493,27 @@ namespace VlessApp
 
         // Дублирует то, что делает плагин: если он по какой-то причине не смог обновить
         // плитку, приложение поправит её, как только само увидит поднятый туннель.
-        private void UpdateLiveTileConnected(string connName)
+        //
+        // host — сервер из сеанса туннеля. Выбранная строка списка может быть уже другой
+        // (выбор во время сеанса применяется только при следующем подключении), и тогда
+        // её протокол и адрес на плитке были бы чужими — показываем только адрес сеанса.
+        private void UpdateLiveTileConnected(string connName, string host)
         {
             try
             {
                 var p = _selectedProfile;
                 string details = "";
-                if (p != null)
+                if (p != null && (string.IsNullOrEmpty(host) ||
+                                  string.Equals(p.Address, host, StringComparison.OrdinalIgnoreCase)))
                 {
                     string proto = p.IsShadowsocks ? "shadowsocks"
                                  : p.IsAmneziaWg ? "amneziawg"
                                  : "vless";
                     details = string.IsNullOrEmpty(p.Address) ? proto : $"{proto} · {p.Address}";
+                }
+                else if (!string.IsNullOrEmpty(host))
+                {
+                    details = host;
                 }
                 VlessVpnTask.LiveTile.ShowConnected(connName, details);
             }
