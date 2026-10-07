@@ -165,6 +165,15 @@ namespace VlessApp
         private VlessProfile _selectedProfile = null;
         private IVpnProfile _cachedProfile = null;
 
+        // Строка выбрана, пока процесс туннеля был жив, и в настройки туннеля (v_*) ещё не
+        // записана: это его живой конфиг, менять его посреди сеанса нельзя. Раньше такой
+        // выбор применялся только кнопкой питания, а подключение из настроек или центра
+        // уведомлений молча шло на прежний сервер, хотя в списке был выделен новый. Теперь
+        // он записывается, как только замок процесса туннеля освободится. Флаг хранится и в
+        // LocalSettings: процесс может уйти, когда приложения уже нет.
+        private bool _pendingSelection;
+        private const string PendingSelectionKey = "v_PendingSelection";
+
         public MainPage()
         {
             this.InitializeComponent();
@@ -276,6 +285,7 @@ namespace VlessApp
                 _tunnelStatus = VpnManagementConnectionStatus.Disconnected;
                 if (connecting || up) MarkDeadSessionDown(state, seen);
                 else AppLog.W("[ТУННЕЛЬ] при запуске: процесса туннеля нет (" + seen + ")");
+                ApplyPendingSelection("при запуске");
                 return;
             }
 
@@ -318,6 +328,7 @@ namespace VlessApp
             StatusText.Text = gone
                 ? "Прежний туннель завершён."
                 : "Прежний туннель не завершился. Подождите и попробуйте подключиться снова.";
+            if (gone) ApplyPendingSelection("при запуске, после ухода прежнего туннеля");
 
             // Не ушёл — кнопка скажет «ОТКЛЮЧЕНИЕ…», а следующее нажатие дождётся его и
             // спросит, открывать ли настройки всё равно.
@@ -491,6 +502,10 @@ namespace VlessApp
                 var state = VlessVpnTask.TunnelContract.ReadState();
                 var status = TunnelClient.StatusOf(lockState, state);
                 LogTunnelState(status + " — " + TunnelClient.Describe(lockState, state));
+
+                // Процесса туннеля нет — отложенный выбор можно писать. До ApplyVpnStatus:
+                // при переходе «подключён → отключён» оно закрывает приложение.
+                if (lockState == VlessVpnTask.LockState.Free) ApplyPendingSelection("туннель отключён");
 
                 ApplyVpnStatus(status, TunnelDisplayName(state), state != null ? state.Host : null);
             }
@@ -831,6 +846,9 @@ namespace VlessApp
 
                 if (released)
                 {
+                    // Самый частый путь к отложенному выбору: выбрал сервер во время сеанса,
+                    // отключился кнопкой. Опрос сюда не доходит — приложение закроется сразу.
+                    ApplyPendingSelection("после отключения");
                     AppLog.W("  туннель отпущен, закрываю приложение");
                     HardResetMainPage();
                     return;
@@ -975,6 +993,7 @@ namespace VlessApp
                 }
 
                 _vpnManager.WriteSettings(_selectedProfile);
+                SetPendingSelection(false);
                 AppLog.W("  настройки записаны, туннель поднимает фоновая задача (дальше — vpnlog.txt)");
 
                 // Номер набора пишется последним, после всех v_*: плагин, увидевший новый
@@ -1641,17 +1660,19 @@ namespace VlessApp
             // числе повторный набор, который система делает сама поверх идущего сеанса.
             // Раньше нажатие на строку переписывало их сразу, и 7 октября туннель набирал
             // cz, пока приложение трижды записало pl. Пока процесс туннеля жив, конфиг не
-            // трогаем: выбор запомнен и запишется при нажатии «Подключить» — уже после
-            // того, как прежний процесс уйдёт.
+            // трогаем: выбор отложен и запишется, как только процесс уйдёт (опрос, кнопка
+            // «Отключить», сверка при следующем запуске) или при нажатии «Подключить».
             if (TunnelClient.ProbePlugin() == VlessVpnTask.LockState.Held)
             {
                 StatusText.Text = "Сервер выбран. Он применится при следующем подключении.";
-                AppLog.W($"[ВЫБОР] '{profile.Name}': процесс туннеля работает — настройки туннеля не трогаю, запишу при подключении");
+                SetPendingSelection(true);
+                AppLog.W($"[ВЫБОР] '{profile.Name}': процесс туннеля работает — настройки туннеля не трогаю, запишу, когда он уйдёт");
             }
             else
             {
                 if (!_isConnected) StatusText.Text = $"Выбран: {profile.Name}";
                 _vpnManager.WriteSettings(profile);
+                SetPendingSelection(false);
                 AppLog.W($"[ВЫБОР] '{profile.Name}': записан в настройки туннеля");
             }
 
@@ -1663,6 +1684,63 @@ namespace VlessApp
             var localSettings = Windows.Storage.ApplicationData.Current.LocalSettings;
             localSettings.Values["v_LastSelectedAddress"] = profile.Address;
             localSettings.Values["v_LastSelectedPort"] = profile.Port;
+        }
+
+        private void SetPendingSelection(bool pending)
+        {
+            _pendingSelection = pending;
+            try { Windows.Storage.ApplicationData.Current.LocalSettings.Values[PendingSelectionKey] = pending; } catch { }
+        }
+
+        // Записать отложенный выбор, если процесса туннеля нет. Замок проверяем ещё раз прямо
+        // перед записью: v_* — это два десятка отдельных записей, и попасть ими в только что
+        // запущенный процесс туннеля нельзя.
+        private void ApplyPendingSelection(string where)
+        {
+            if (!_pendingSelection) return;
+
+            var p = _selectedProfile;
+            if (p == null || string.IsNullOrEmpty(p.Address))
+            {
+                // Выбранную строку удалили — писать нечего.
+                SetPendingSelection(false);
+                return;
+            }
+
+            if (TunnelClient.ProbePlugin() != VlessVpnTask.LockState.Free) return;
+
+            _vpnManager.WriteSettings(p);
+            SetPendingSelection(false);
+            AppLog.W($"[ВЫБОР] отложенный выбор записан: '{p.Name}' ({where})");
+        }
+
+        // При запуске: не остался ли с прошлой жизни выбор, так и не записанный в настройки
+        // туннеля. Кроме флага сверяем v_Address/v_Port с выбранной строкой (по ним же выбор
+        // и восстанавливается): 1.4.0.5 флага не писал, и такие установки иначе так и
+        // остались бы с прежним сервером в настройках туннеля.
+        private void RestorePendingSelection()
+        {
+            var p = _selectedProfile;
+            if (p == null)
+            {
+                SetPendingSelection(false);
+                return;
+            }
+
+            bool marked = false;
+            bool differs = false;
+            try
+            {
+                var s = Windows.Storage.ApplicationData.Current.LocalSettings.Values;
+                marked = (s[PendingSelectionKey] as bool?) ?? false;
+                differs = !string.Equals((s["v_Address"] as string) ?? "", p.Address ?? "", StringComparison.Ordinal) ||
+                          ((s["v_Port"] as int?) ?? 0) != p.Port;
+            }
+            catch { }
+
+            _pendingSelection = marked || differs;
+            if (_pendingSelection)
+                AppLog.W($"[ВЫБОР] при запуске: '{p.Name}' ещё не записан в настройки туннеля — запишу, когда процесса туннеля не будет");
         }
 
         private void ProfilesList_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -2602,6 +2680,8 @@ namespace VlessApp
                     StatusText.Text = $"Выбран: {_selectedProfile.Name}";
                 }
             }
+
+            RestorePendingSelection();
         }
 
         private async System.Threading.Tasks.Task PingServerAsync(VlessProfile profile)
