@@ -16,12 +16,13 @@ namespace VlessVpnTask
         private static System.Threading.Tasks.Task _worker;
         private static string _path;
         private static string _prevPath;
+        private static string _prev2Path;
         private static long _written;
         private static volatile bool _started;
         private static readonly object _initLock = new object();
 
         // Потолок одного файла лога. При превышении текущий уезжает в vpnlog.prev.txt,
-        // и запись продолжается в чистый файл. На диске максимум два файла ≈ 8 МБ.
+        // и запись продолжается в чистый файл. На диске максимум три файла ≈ 12 МБ.
         private const long MaxBytes = 4L * 1024 * 1024;
 
         public static void Init()
@@ -35,11 +36,12 @@ namespace VlessVpnTask
                     // System.IO по пути LocalFolder работает в UWP и быстрее WinRT-API.
                     _path = Path.Combine(ApplicationData.Current.LocalFolder.Path, "vpnlog.txt");
                     _prevPath = Path.Combine(ApplicationData.Current.LocalFolder.Path, "vpnlog.prev.txt");
+                    _prev2Path = Path.Combine(ApplicationData.Current.LocalFolder.Path, "vpnlog.prev2.txt");
                     // Каждый запуск начинает лог с нуля: раньше файл открывался только на
                     // дозапись и рос бесконечно через все подключения. Прошлый лог не теряем —
                     // он уезжает в vpnlog.prev.txt, что важно при разборе падения: после сбоя
                     // обычно сразу переподключаются, и без этого предыдущий лог затёрся бы.
-                    Rotate();
+                    Rotate(false);
                 }
                 catch { _path = null; }
 
@@ -123,14 +125,62 @@ namespace VlessVpnTask
             catch { /* поток-демон, тихо выходим при завершении процесса */ }
         }
 
-        // Текущий лог → vpnlog.prev.txt, старый prev удаляем. Вызывается при старте и при
-        // превышении MaxBytes. Всё в try/catch: диагностика не должна ломать VPN.
-        private static void Rotate()
+        // Текущий лог → vpnlog.prev.txt, прошлый prev → vpnlog.prev2.txt, самый старый
+        // удаляем. Вызывается при старте и при превышении MaxBytes. Всё в try/catch:
+        // диагностика не должна ломать VPN.
+        //
+        // Одного запасного файла не хватало: система поднимает процесс туннеля по
+        // нескольку раз подряд (повторные наборы, отключение и сразу новое подключение),
+        // и к моменту, когда пользователь присылает журналы, лог интересного процесса
+        // успевал уехать за край. 7 октября так, судя по всему, пропали журналы как
+        // минимум двух процессов.
+        private static void Rotate(bool bySize)
         {
             if (_path == null) return;
+            try { if (File.Exists(_prev2Path)) File.Delete(_prev2Path); } catch { }
+            try { if (File.Exists(_prevPath)) File.Move(_prevPath, _prev2Path); } catch { }
+            // prev не уехал (prev2 не удалился) — освобождаем место, как и раньше: свежий
+            // лог важнее самого старого.
             try { if (File.Exists(_prevPath)) File.Delete(_prevPath); } catch { }
             try { if (File.Exists(_path)) File.Move(_path, _prevPath); } catch { }
             _written = 0;
+            WriteHeader(bySize);
+        }
+
+        // Первая строка каждого файла: какой процесс пишет, какой версией и когда. Без неё
+        // по присланным файлам нельзя было сказать, один это процесс или разные, и какая
+        // сборка стояла у пользователя: в строках лога есть только время суток.
+        //
+        // Пишем прямо в файл, мимо очереди: при ротации по размеру очередь уже полна строк,
+        // и заголовок, поставленный в её хвост, оказался бы не первым.
+        private static void WriteHeader(bool bySize)
+        {
+            try
+            {
+                string header = DateTime.Now.ToString("HH:mm:ss.fff") + "  [PROC] pid=" + TunnelContract.CurrentProcessId()
+                                + ", MetroBox " + PackageVersion()
+                                + ", " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+                                + (bySize ? " — продолжение: прошлый файл перерос предел и уехал в vpnlog.prev.txt" : "")
+                                + "\r\n";
+                using (var fs = new FileStream(_path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite, 1024))
+                using (var w = new StreamWriter(fs, new UTF8Encoding(false)))
+                {
+                    w.Write(header);
+                    w.Flush();
+                    _written = fs.Length;
+                }
+            }
+            catch { }
+        }
+
+        private static string PackageVersion()
+        {
+            try
+            {
+                var v = Windows.ApplicationModel.Package.Current.Id.Version;
+                return v.Major + "." + v.Minor + "." + v.Build + "." + v.Revision;
+            }
+            catch { return "?"; }
         }
 
         private static void FlushToDisk(string text)
@@ -152,7 +202,7 @@ namespace VlessVpnTask
 
             // Длинная сессия под нагрузкой (YouTube) пишет мегабайты — не даём файлу
             // расти неограниченно даже без перезапуска.
-            if (_written > MaxBytes) Rotate();
+            if (_written > MaxBytes) Rotate(true);
         }
     }
 }
