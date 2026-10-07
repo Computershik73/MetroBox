@@ -1310,9 +1310,24 @@ namespace VlessApp
             if (profile == null || string.IsNullOrEmpty(profile.Address)) return;
 
             _selectedProfile = profile;
-            if (!_isConnected) StatusText.Text = $"Выбран: {profile.Name}";
 
-            _vpnManager.WriteSettings(profile);
+            // Настройки v_* — это живой конфиг туннеля: его читает каждый Connect, в том
+            // числе повторный набор, который система делает сама поверх идущего сеанса.
+            // Раньше нажатие на строку переписывало их сразу, и 7 октября туннель набирал
+            // cz, пока приложение трижды записало pl. Пока процесс туннеля жив, конфиг не
+            // трогаем: выбор запомнен и запишется при нажатии «Подключить» — уже после
+            // того, как прежний процесс уйдёт.
+            if (TunnelClient.ProbePlugin() == VlessVpnTask.LockState.Held)
+            {
+                StatusText.Text = "Сервер выбран. Он применится при следующем подключении.";
+                AppLog.W($"[ВЫБОР] '{profile.Name}': процесс туннеля работает — настройки туннеля не трогаю, запишу при подключении");
+            }
+            else
+            {
+                if (!_isConnected) StatusText.Text = $"Выбран: {profile.Name}";
+                _vpnManager.WriteSettings(profile);
+                AppLog.W($"[ВЫБОР] '{profile.Name}': записан в настройки туннеля");
+            }
 
             foreach (var p in _allProfiles)
             {
