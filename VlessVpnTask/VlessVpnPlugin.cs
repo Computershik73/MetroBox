@@ -730,6 +730,10 @@ namespace VlessVpnTask
 
         public void Disconnect(VpnChannel channel)
         {
+            // Если плагин сам попросил систему отключить профиль, вот он, ответ системы:
+            // запасной путь с остановкой канала больше не нужен.
+            try { _endSignal?.TrySetResult(true); } catch { }
+
             if (_disconnected) { try { channel?.Stop(); } catch { } return; }
             _disconnected = true;
             SetTunnelUp(false);
@@ -763,6 +767,146 @@ namespace VlessVpnTask
             IsConnected = false;
             try { Disconnected?.Invoke(); } catch { }
             FileLog.Important("[VPN PLUGIN] Disconnect: ресурсы освобождены.");
+        }
+
+        // ===================== плагин сам завершает сеанс =====================
+        //
+        // Раньше плагин, решив закончить сеанс сам (закрыли приложение, Connect не удался),
+        // звал собственный Disconnect, то есть channel.Stop(). В образце Microsoft прямо
+        // сказано, что так делать нельзя: после остановки канала самим плагином система
+        // тут же набирает профиль заново. Плагин должен попросить систему отключить
+        // ПРОФИЛЬ (VpnManagementAgent.DisconnectProfileAsync), и тогда система сама зовёт
+        // наш Disconnect — штатный путь со всей уборкой и выходом процесса.
+        //
+        // Ждать DisconnectProfileAsync на потоке платформы нельзя: отключая профиль,
+        // система сама полезет в плагин, и вышла бы взаимная блокировка. Поэтому всё —
+        // в Task.Run. Если за 6 с после просьбы Disconnect так и не пришёл, останавливаем
+        // канал сами, как раньше; повторный набор после этого отсекает защита от
+        // воскрешения в начале Connect.
+
+        private const int EndProfileTimeoutMs = 8000;
+        private const int EndFallbackMs = 6000;
+
+        private int _endingSession;                        // 0/1: идёт EndSessionFromPlugin
+        private volatile TaskCompletionSource<bool> _endSignal;   // взводит Disconnect
+
+        // Плагин ждёт, пока система отключит профиль. Выходить процессу в это время рано:
+        // отключение профиля оборвалось бы на середине.
+        internal bool EndingSession => System.Threading.Volatile.Read(ref _endingSession) == 1;
+
+        internal void EndSessionFromPlugin(string reason)
+        {
+            if (System.Threading.Interlocked.Exchange(ref _endingSession, 1) == 1)
+            {
+                FileLog.Important($"[END] Сеанс уже завершается — повторный запрос ({reason}) пропускаю.");
+                return;
+            }
+
+            var signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _endSignal = signal;
+            int gen = System.Threading.Volatile.Read(ref ConnectGeneration);
+            FileLog.Important($"[END] Завершаю сеанс ({reason}): прошу систему отключить профиль.");
+
+            Task.Run(async () =>
+            {
+                try
+                {
+                    try { await DisconnectOwnProfilesAsync(); }
+                    catch (Exception ex) { FileLog.Important($"[END] Отключение профилей не удалось: {ex.Message}"); }
+
+                    TunnelContract.MarkEndRequested();
+
+                    if (await Task.WhenAny(signal.Task, Task.Delay(EndFallbackMs)) == signal.Task)
+                    {
+                        FileLog.Important("[END] Система прислала Disconnect — сеанс завершён штатно.");
+                        return;
+                    }
+
+                    // Пока ждали, система могла прийти с новым подключением: его канал не наш,
+                    // останавливать его нельзя.
+                    if (System.Threading.Volatile.Read(ref ConnectGeneration) != gen)
+                    {
+                        FileLog.Important("[END] Disconnect не пришёл, но началось новое подключение — канал не трогаю.");
+                        return;
+                    }
+
+                    FileLog.Important($"[END] fallback: система не прислала Disconnect за {EndFallbackMs / 1000} с — останавливаю канал сам");
+                    // Отметку обновляем: на остановку канала система может ответить новым
+                    // набором, и защита от воскрешения должна считать время от этого момента,
+                    // а не от просьбы, сделанной до 14 с назад.
+                    TunnelContract.MarkEndRequested();
+                    try { Disconnect(_channel); }
+                    catch (Exception ex) { FileLog.Important($"[END] fallback: Disconnect не удался: {ex.Message}"); }
+                }
+                catch (Exception ex)
+                {
+                    FileLog.Important($"[END] Ошибка завершения сеанса: {ex.Message}");
+                }
+                finally
+                {
+                    if (ReferenceEquals(_endSignal, signal)) _endSignal = null;
+                    System.Threading.Volatile.Write(ref _endingSession, 0);
+
+                    // Запрос выхода от Disconnect мог прийти, пока мы ждали ответа службы VPN,
+                    // и тогда его отложили. Просим снова: правило выхода само откажется, если
+                    // в процессе уже идёт новый сеанс.
+                    VpnBackgroundTask.RequestExit("сеанс завершён плагином");
+                }
+            });
+        }
+
+        // Наши профили — те, что привязаны к этому пакету. На W10M профиль, созданный в
+        // настройках вручную, показывает пустое имя пакета плагина, поэтому пустое тоже
+        // считаем своим (то же правило, что и в приложении). Профили отключаем
+        // параллельно, каждый не дольше 8 с: служба VPN выполняет такие вызовы по очереди,
+        // и один зависший не должен держать остальные.
+        private static async Task DisconnectOwnProfilesAsync()
+        {
+            string family = "";
+            try { family = Windows.ApplicationModel.Package.Current.Id.FamilyName; } catch { }
+
+            var agent = new VpnManagementAgent();
+            var profiles = await agent.GetProfilesAsync();
+
+            var calls = new List<Task>();
+            foreach (var p in profiles)
+            {
+                var plug = p as VpnPlugInProfile;
+                if (plug == null) continue;
+                string pfn = plug.VpnPluginPackageFamilyName;
+                if (!string.IsNullOrEmpty(pfn) && !string.Equals(pfn, family, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                calls.Add(DisconnectProfileLoggedAsync(agent, plug));
+            }
+
+            if (calls.Count == 0)
+            {
+                FileLog.Important("[END] Своих профилей VPN не найдено — отключать нечего.");
+                return;
+            }
+            await Task.WhenAll(calls);
+        }
+
+        private static async Task DisconnectProfileLoggedAsync(VpnManagementAgent agent, VpnPlugInProfile profile)
+        {
+            string name = profile.ProfileName;
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                var call = agent.DisconnectProfileAsync(profile).AsTask();
+                if (await Task.WhenAny(call, Task.Delay(EndProfileTimeoutMs)) != call)
+                {
+                    ObserveAbandoned(call);
+                    FileLog.Important($"[END] DisconnectProfileAsync('{name}') = нет ответа за {sw.ElapsedMilliseconds} мс");
+                    return;
+                }
+                var status = await call;
+                FileLog.Important($"[END] DisconnectProfileAsync('{name}') = {status} за {sw.ElapsedMilliseconds} мс");
+            }
+            catch (Exception ex)
+            {
+                FileLog.Important($"[END] DisconnectProfileAsync('{name}') — ошибка за {sw.ElapsedMilliseconds} мс: {ex.Message}");
+            }
         }
 
         public void Encapsulate(VpnChannel channel, VpnPacketBufferList packets, VpnPacketBufferList encapulatedPackets)

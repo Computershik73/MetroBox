@@ -193,6 +193,11 @@ namespace VlessVpnTask
                     why = "выполняется Connect";
                 else if (_plugin.IsConnected)
                     why = "туннель поднят";
+                else if (_plugin.EndingSession)
+                    // Плагин попросил систему отключить профиль и ждёт её Disconnect: выход
+                    // сейчас оборвал бы это на середине. Когда ожидание кончится, выход
+                    // попросит Disconnect или сборщик простоя.
+                    why = "плагин ждёт, пока система отключит профиль";
                 else if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration) != _exitGeneration)
                     why = "после запроса пришло новое подключение";
                 else if (sinceActivationMs < ActivationQuietMs)
@@ -269,7 +274,8 @@ namespace VlessVpnTask
             {
                 bool idle = !_exitStarted && !_exitPending
                             && System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectInFlight) == 0
-                            && !_plugin.IsConnected;
+                            && !_plugin.IsConnected
+                            && !_plugin.EndingSession;
                 if (!idle) { _idleTicks = 0; return; }
                 if (++_idleTicks < ReaperIdleTicks) return;
                 _idleTicks = 0;
