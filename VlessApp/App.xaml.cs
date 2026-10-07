@@ -29,22 +29,42 @@ namespace VlessApp
             // Падение приложения иначе видно только в системном журнале ошибок, и то
             // одним кодом 0x80131500 без текста. Записываем исключение к себе, чтобы
             // пользователь мог прислать его вместе с остальным журналом.
+            //
+            // Номер процесса в заголовке нужен потому, что этот конструктор выполняется
+            // и в процессе туннеля (см. HookUnobservedTaskExceptions): без номера запись
+            // нельзя приписать ни приложению, ни туннелю.
             this.UnhandledException += (s, e) =>
             {
                 try
                 {
-                    AppLog.W("──── НЕОБРАБОТАННОЕ ИСКЛЮЧЕНИЕ ────");
+                    AppLog.W("──── НЕОБРАБОТАННОЕ ИСКЛЮЧЕНИЕ (pid " + VlessVpnTask.TunnelContract.CurrentProcessId() + ") ────");
                     AppLog.W("  " + e.Message);
                     AppLog.W("  " + (e.Exception == null ? "<нет объекта исключения>" : e.Exception.ToString()));
                 }
                 catch { }
             };
+        }
+
+        // Фоновая задача VPN объявлена в манифесте с Executable="VlessApp.exe": система
+        // запускает для неё отдельный процесс того же exe, и в нём тоже создаётся App —
+        // то есть отрабатывает конструктор выше. Обработчик непрочитанных исключений,
+        // подписанный там, ловил исключения туннеля (брошенные поиски DNS сервера) и
+        // писал их в applog.txt вперемешку с записями самого приложения. В журнале это
+        // выглядело так, будто DNS не работал у приложения. OnLaunched вызывается только
+        // в процессе интерфейса, поэтому подписываемся здесь — и один раз: OnLaunched
+        // повторяется при каждом нажатии на плитку уже запущенного приложения.
+        private static bool _unobservedHooked;
+
+        private static void HookUnobservedTaskExceptions()
+        {
+            if (_unobservedHooked) return;
+            _unobservedHooked = true;
 
             TaskScheduler.UnobservedTaskException += (s, e) =>
             {
                 try
                 {
-                    AppLog.W("──── ИСКЛЮЧЕНИЕ В ФОНОВОЙ ЗАДАЧЕ ────");
+                    AppLog.W("──── ИСКЛЮЧЕНИЕ В ФОНОВОЙ ЗАДАЧЕ (pid " + VlessVpnTask.TunnelContract.CurrentProcessId() + ") ────");
                     AppLog.W("  " + e.Exception);
                 }
                 catch { }
@@ -81,6 +101,15 @@ namespace VlessApp
             // Журнал начинается заново на каждый запуск: его отправляют целиком,
             // и разбирать склейку за все прошлые сессии невозможно.
             if (Window.Current.Content == null) AppLog.Reset();
+            HookUnobservedTaskExceptions();
+
+            // Номер процесса — чтобы сопоставить запуск с записями туннеля в vpnlog.txt.
+            // Прежнее состояние говорит, как закончилась прошлая жизнь приложения:
+            // ClosedByUser, Terminated (система выгрузила его в фоне), Running (повторное
+            // нажатие на плитку). Решений по нему не принимаем — Terminated бывает и после
+            // выгрузки, о которой пользователь не просил, — только записываем.
+            AppLog.W("[ЖИЗНЬ] pid=" + VlessVpnTask.TunnelContract.CurrentProcessId() +
+                     ", PreviousExecutionState=" + e.PreviousExecutionState);
             HoldAliveLock();
 
             Frame rootFrame = Window.Current.Content as Frame;
@@ -113,7 +142,10 @@ namespace VlessApp
             throw new Exception("Failed to load Page " + e.SourcePageType.FullName);
         }
 
-        // ПРИНУДИТЕЛЬНОЕ ОТКЛЮЧЕНИЕ VPN ПРИ ВЫХОДЕ ПОЛЬЗОВАТЕЛЯ ИЗ ПРИЛОЖЕНИЯ
+        // Приостановка — не закрытие. Она наступает и тогда, когда приложение само
+        // открывает настройки VPN, чтобы пользователь нажал там «Подключить», поэтому
+        // туннель здесь трогать нельзя. О настоящем закрытии событие не приходит вовсе;
+        // туннель узнаёт о нём сам, по освободившемуся app.alive.
         private void OnSuspending(object sender, SuspendingEventArgs e)
         {
             var deferral = e.SuspendingOperation.GetDeferral();
