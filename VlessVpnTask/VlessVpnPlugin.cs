@@ -530,12 +530,18 @@ namespace VlessVpnTask
             // здесь и больше не обновлялся: после переключения все новые сокеты продолжали
             // привязываться к исчезнувшему локальному адресу, и туннель не восстанавливался
             // до ручного переподключения.
-            try
+            // Подписываемся один раз: повторный Connect без Disconnect раньше добавлял ещё
+            // один обработчик, а снимался при отключении только один — каждое событие сети
+            // потом обрабатывалось столько раз, сколько было переподключений.
+            if (!_netWatchActive)
             {
-                NetworkInformation.NetworkStatusChanged += OnNetworkStatusChanged;
-                _netWatchActive = true;
+                try
+                {
+                    NetworkInformation.NetworkStatusChanged += OnNetworkStatusChanged;
+                    _netWatchActive = true;
+                }
+                catch (Exception ex) { FileLog.Important($"[NET] Не удалось подписаться на смену сети: {ex.Message}"); }
             }
-            catch (Exception ex) { FileLog.Important($"[NET] Не удалось подписаться на смену сети: {ex.Message}"); }
 
             try
             {
@@ -636,6 +642,11 @@ namespace VlessVpnTask
 
                 FileLog.W("[VPN PLUGIN] Настройка сокетов ядра...");
                 var loHost = new HostName("127.0.0.1");
+
+                // Повторный Connect без Disconnect: петлю прошлого сеанса закрываем, иначе
+                // её сокеты (и тот, что был отдан системе в AssociateTransport) так и
+                // оставались открытыми до конца процесса.
+                DisposeLoopback();
 
                 _dummyTrigger = new DatagramSocket();
                 WaitLoopback(_dummyTrigger.BindEndpointAsync(loHost, ""), "привязка триггера");
@@ -1210,6 +1221,9 @@ namespace VlessVpnTask
 
             FileLog.W("[VPN PLUGIN] Настройка сокетов ядра (AWG)...");
             var loHost = new HostName("127.0.0.1");
+
+            // Петлю прошлого сеанса закрываем — см. тот же шаг в Connect.
+            DisposeLoopback();
 
             _dummyTrigger = new DatagramSocket();
             WaitLoopback(_dummyTrigger.BindEndpointAsync(loHost, ""), "привязка триггера");
