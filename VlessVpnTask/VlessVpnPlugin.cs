@@ -302,6 +302,89 @@ namespace VlessVpnTask
             return left <= 0 ? 0 : (int)left;
         }
 
+        // ===================== ожидания внутри Connect =====================
+
+        private const int MuxAttempts = 3;
+        private const int MuxMinAttemptBudgetMs = 9000;   // TCP до 8 с + запас на рукопожатие
+        private const int MuxPauseBetweenAttemptsMs = 1000;
+        private const int LoopbackWaitMs = 3000;
+
+        // MUX-соединение до подъёма TUN. Раньше это были три попытки без общего предела:
+        // каждая — TCP до 8 с, очередь рукопожатий без срока и само рукопожатие до 8 с, плюс
+        // полторы секунды ожидания даже после последней попытки. 7 октября цикл занял 30 с из
+        // 38 с всего Connect. Теперь каждая попытка ограничена остатком бюджета и отменой,
+        // новая начинается, только если на неё осталось хотя бы 9 с, а пауза в 1 с стоит
+        // только МЕЖДУ попытками. DNS внутри цикла больше нет: адрес сервера к этому
+        // моменту уже есть всегда, без него Connect сюда не доходит.
+        private async Task<VlessConnection> PreEstablishMuxAsync(System.Threading.CancellationToken ct)
+        {
+            for (int attempt = 1; attempt <= MuxAttempts; attempt++)
+            {
+                if (ct.IsCancellationRequested) return null;
+
+                try
+                {
+                    PhysicalIp = GetPhysicalIpHostName();
+                    if (PhysicalIp != null && PhysicalIp.IPInformation != null)
+                    {
+                        PhysicalAdapter = PhysicalIp.IPInformation.NetworkAdapter;
+                    }
+
+                    var conn = new VlessConnection(_config, _channel);
+                    var start = conn.StartAsync();
+                    if (await Task.WhenAny(start, Task.Delay(RemainingBudgetMs(), ct)) != start)
+                    {
+                        // Закрытие сокетов обрывает зависшую попытку; её исход нам уже не
+                        // нужен, но ошибку читаем, чтобы она не всплыла непрочитанной.
+                        try { conn.Close(); } catch { }
+                        ObserveAbandoned(start);
+                        FileLog.W(ct.IsCancellationRequested
+                            ? $"[VPN PLUGIN] [Попытка {attempt}] Прервана: подключение отменено."
+                            : $"[VPN PLUGIN] [Попытка {attempt}] Не уложилась в бюджет подключения.");
+                        return null;
+                    }
+
+                    if (await start) return conn;
+                    conn.Close();
+                }
+                catch (Exception ex)
+                {
+                    FileLog.W($"[VPN PLUGIN] Попытка {attempt} завершилась ошибкой: {ex.Message}");
+                }
+
+                if (attempt == MuxAttempts) break;
+
+                int left = RemainingBudgetMs();
+                if (left < MuxPauseBetweenAttemptsMs + MuxMinAttemptBudgetMs)
+                {
+                    FileLog.W($"[VPN PLUGIN] [Попытка {attempt}] Бюджета на новую попытку не осталось ({left} мс).");
+                    break;
+                }
+
+                FileLog.W($"[VPN PLUGIN] [Попытка {attempt}] Сеть не готова. Ожидаем 1 сек...");
+                try { await Task.Delay(MuxPauseBetweenAttemptsMs, ct); }
+                catch (OperationCanceledException) { return null; }
+            }
+            return null;
+        }
+
+        // Петля loopback поднимается за доли секунды, но ждали её без срока — прямо на
+        // потоке платформы. Теперь не дольше 3 с на шаг, иначе честная ошибка.
+        private static void WaitLoopback(Windows.Foundation.IAsyncAction op, string what)
+        {
+            var t = op.AsTask();
+            bool done;
+            try { done = t.Wait(LoopbackWaitMs); }
+            catch (AggregateException ae) { throw ae.GetBaseException(); }
+
+            if (!done)
+            {
+                try { op.Cancel(); } catch { }
+                ObserveAbandoned(t);
+                throw new Exception($"Петля loopback не поднялась за {LoopbackWaitMs / 1000} с ({what}).");
+            }
+        }
+
         private void PublishState(string phase, string why)
         {
             TunnelContract.WriteState(new TunnelState
@@ -547,16 +630,16 @@ namespace VlessVpnTask
                 var loHost = new HostName("127.0.0.1");
 
                 _dummyTrigger = new DatagramSocket();
-                _dummyTrigger.BindEndpointAsync(loHost, "").AsTask().Wait();
+                WaitLoopback(_dummyTrigger.BindEndpointAsync(loHost, ""), "привязка триггера");
                 string triggerPort = _dummyTrigger.Information.LocalPort;
 
                 _dummyTransport = new DatagramSocket();
                 _channel.AssociateTransport(_dummyTransport, null);
-                _dummyTransport.BindEndpointAsync(loHost, "").AsTask().Wait();
+                WaitLoopback(_dummyTransport.BindEndpointAsync(loHost, ""), "привязка транспорта");
                 string transportPort = _dummyTransport.Information.LocalPort;
 
-                _dummyTransport.ConnectAsync(loHost, triggerPort).AsTask().Wait();
-                _dummyTrigger.ConnectAsync(loHost, transportPort).AsTask().Wait();
+                WaitLoopback(_dummyTransport.ConnectAsync(loHost, triggerPort), "соединение транспорта");
+                WaitLoopback(_dummyTrigger.ConnectAsync(loHost, transportPort), "соединение триггера");
 
                 FileLog.W($"[VPN PLUGIN] Дамми-петля поднята: {transportPort}->{triggerPort}");
 
@@ -600,52 +683,7 @@ namespace VlessVpnTask
                     VlessConnection preConn = null;
                     try
                     {
-                        preConn = Task.Run(async () =>
-                        {
-                            for (int attempt = 1; attempt <= 3; attempt++)
-                            {
-                                try
-                                {
-                                    PhysicalIp = GetPhysicalIpHostName();
-                                    if (PhysicalIp != null && PhysicalIp.IPInformation != null)
-                                    {
-                                        PhysicalAdapter = PhysicalIp.IPInformation.NetworkAdapter;
-                                    }
-
-                                    if (string.IsNullOrEmpty(ServerIp))
-                                    {
-                                        var resolveTask = System.Net.Dns.GetHostAddressesAsync(_config.Address);
-                                        if (await Task.WhenAny(resolveTask, Task.Delay(2500)) == resolveTask)
-                                        {
-                                            foreach (var ip in await resolveTask)
-                                            {
-                                                if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-                                                {
-                                                    ServerIp = ip.ToString();
-                                                    FileLog.W($"[VPN PLUGIN] [Попытка {attempt}] Успешно разрешен IP: {ServerIp}");
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    var conn = new VlessConnection(_config, _channel);
-                                    if (await conn.StartAsync())
-                                    {
-                                        return conn;
-                                    }
-                                    conn.Close();
-                                }
-                                catch (Exception ex)
-                                {
-                                    FileLog.W($"[VPN PLUGIN] Попытка {attempt} завершилась ошибкой: {ex.Message}");
-                                }
-
-                                FileLog.W($"[VPN PLUGIN] [Попытка {attempt}] Сеть не готова. Ожидаем 1.5 сек...");
-                                await Task.Delay(1500);
-                            }
-                            return null;
-                        }).GetAwaiter().GetResult();
+                        preConn = Task.Run(() => PreEstablishMuxAsync(ct)).GetAwaiter().GetResult();
                     }
                     catch (Exception ex)
                     {
@@ -653,7 +691,10 @@ namespace VlessVpnTask
                     }
 
                     if (preConn == null)
+                    {
+                        ThrowIfConnectCancelled(ct);
                         throw new Exception("Reality/MUX handshake до TUN не удался (все попытки исчерпаны).");
+                    }
 
                     _natEngine.SetPreEstablishedMux(preConn);
                     FileLog.W("[VPN PLUGIN] MUX поднят ДО TUN успешно.");
@@ -885,16 +926,16 @@ namespace VlessVpnTask
             var loHost = new HostName("127.0.0.1");
 
             _dummyTrigger = new DatagramSocket();
-            _dummyTrigger.BindEndpointAsync(loHost, "").AsTask().Wait();
+            WaitLoopback(_dummyTrigger.BindEndpointAsync(loHost, ""), "привязка триггера");
             string triggerPort = _dummyTrigger.Information.LocalPort;
 
             _dummyTransport = new DatagramSocket();
             _channel.AssociateTransport(_dummyTransport, null);
-            _dummyTransport.BindEndpointAsync(loHost, "").AsTask().Wait();
+            WaitLoopback(_dummyTransport.BindEndpointAsync(loHost, ""), "привязка транспорта");
             string transportPort = _dummyTransport.Information.LocalPort;
 
-            _dummyTransport.ConnectAsync(loHost, triggerPort).AsTask().Wait();
-            _dummyTrigger.ConnectAsync(loHost, transportPort).AsTask().Wait();
+            WaitLoopback(_dummyTransport.ConnectAsync(loHost, triggerPort), "соединение транспорта");
+            WaitLoopback(_dummyTrigger.ConnectAsync(loHost, transportPort), "соединение триггера");
             _triggerWriter = new DataWriter(_dummyTrigger.OutputStream);
             FileLog.W($"[VPN PLUGIN] Дамми-петля поднята: {transportPort}->{triggerPort}");
 
@@ -914,9 +955,25 @@ namespace VlessVpnTask
             };
 
             // Хендшейк ДО подъёма TUN: если сервер не отвечает, лучше честно упасть здесь,
-            // чем поднять туннель, через который ничего не пойдёт.
-            if (!engine.StartAsync(ServerIp).GetAwaiter().GetResult())
+            // чем поднять туннель, через который ничего не пойдёт. Ждём не дольше остатка
+            // бюджета Connect и до отмены: UDP-сокет открывается без срока, а три попытки
+            // рукопожатия — это ещё до 15 с.
+            var start = engine.StartAsync(ServerIp);
+            if (Task.WhenAny(start, Task.Delay(RemainingBudgetMs(), ct)).GetAwaiter().GetResult() != start)
+            {
+                try { engine.SignalStop(); } catch { }
+                ObserveAbandoned(start);
+                FileLog.Important("[AWG] Хендшейк прерван: " + (ct.IsCancellationRequested && _connectAborted
+                    ? "подключение отменено." : "не уложился в бюджет подключения."));
+                ThrowIfConnectCancelled(ct);
+                throw new Exception($"Хендшейк AmneziaWG не уложился в {ConnectBudgetMs / 1000} с.");
+            }
+            if (!start.GetAwaiter().GetResult())
+            {
+                // Движок ещё не записан в _awgEngine, и его UDP-сокет без этого остался бы открытым.
+                try { engine.SignalStop(); } catch { }
                 throw new Exception("Хендшейк AmneziaWG не удался (проверьте ключи, endpoint и параметры обфускации).");
+            }
 
             // Отменённый после рукопожатия туннель гасим здесь же: в _awgEngine он ещё не
             // записан, и Disconnect о нём не узнал бы.

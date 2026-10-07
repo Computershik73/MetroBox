@@ -556,12 +556,23 @@ namespace VlessVpnTask
         private static readonly System.Threading.SemaphoreSlim HandshakeGate =
             new System.Threading.SemaphoreSlim(2, 2);
 
-        public static async Task EnterHandshakeGateAsync()
+        // Очередь ждали без срока. Рукопожатия гаснущего движка прошлого сеанса ещё держали
+        // места, и новое подключение стояло за ними неопределённо долго — прямо внутри
+        // Connect, который держит поток платформы. Теперь не дольше 8 с; false — место не
+        // досталось, рукопожатие считается неудавшимся, а LeaveHandshakeGate звать НЕЛЬЗЯ.
+        private const int HandshakeGateWaitMs = 8000;
+
+        public static async Task<bool> EnterHandshakeGateAsync()
         {
-            if (HandshakeGate.Wait(0)) return;
+            if (HandshakeGate.Wait(0)) return true;
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            await HandshakeGate.WaitAsync();
+            if (!await HandshakeGate.WaitAsync(HandshakeGateWaitMs))
+            {
+                FileLog.Important("[REALITY GATE] очередь не освободилась за 8 с");
+                return false;
+            }
             FileLog.W($"[REALITY GATE] Ожидание очереди рукопожатий: {sw.ElapsedMilliseconds} мс.");
+            return true;
         }
 
         public static void LeaveHandshakeGate()
@@ -1687,7 +1698,13 @@ namespace VlessVpnTask
 
                     // Ждём очередь ДО запуска таймера: иначе соединение, простоявшее
                     // в очереди, отвалилось бы по таймауту, ни разу не выйдя в сеть.
-                    await RealityTls13Stream.EnterHandshakeGateAsync();
+                    // Место не досталось — рукопожатия не было, освобождать нечего.
+                    if (!await RealityTls13Stream.EnterHandshakeGateAsync())
+                    {
+                        FileLog.W("[VLESS CONN ERROR] Рукопожатие не начато: очередь рукопожатий занята.");
+                        Close();
+                        return false;
+                    }
                     bool timedOut, ok;
                     try
                     {

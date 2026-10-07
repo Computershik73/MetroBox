@@ -96,7 +96,12 @@ namespace VlessVpnTask
                 if (!await SetupSocketAsync(remote, port))
                     return false;
 
-                if (!await DoHandshakeAsync()) return false;
+                bool handshakeOk = await DoHandshakeAsync();
+
+                // Пока шло рукопожатие, движок могли остановить: Connect отменили или он не
+                // уложился в бюджет. Таймеры на остановленном движке жили бы до конца процесса.
+                if (_stopped) { CloseSocket(); return false; }
+                if (!handshakeOk) return false;
 
                 // Страховка приёма. Триггер Decapsulate одноразовый: пока ОС не позвала нас,
                 // повторно мы его не шлём. Если он потеряется — а он теряется — принятые
