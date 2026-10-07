@@ -796,13 +796,14 @@ namespace VlessApp
                 // надпись, и было непонятно, сработало ли нажатие.
                 AppLog.W("  СБОЙ: " + ex);
                 StatusText.Text = "Ошибка: " + ex.Message;
-                await ShowFlowDialogAsync(new ContentDialog
+                var failDialog = new ContentDialog
                 {
                     Title = "Не получилось",
                     Content = "Действие прервалось с ошибкой:\n\n" + ex.Message +
-                              "\n\nПодробности записаны в журнал приложения.",
-                    PrimaryButtonText = "ОК"
-                }, "сбой потока кнопки");
+                              "\n\nПодробности записаны в журнал приложения."
+                };
+                SetDialogCloseButton(failDialog, "ОК");
+                await ShowFlowDialogAsync(failDialog, "сбой потока кнопки");
             }
             finally
             {
@@ -813,6 +814,35 @@ namespace VlessApp
                 ConnectBtn.IsEnabled = true;
                 _flowBusy = false;
             }
+        }
+
+        // CloseButtonText и DefaultButton появились у ContentDialog только в 15063, а
+        // минимальная версия пакета — 14393: там их установка бросает исключение. Раньше это
+        // роняло приложение, а внутри потока кнопки нажатие просто молча ничего не делало
+        // (исключение ловилось, сообщение уходило в скрытую строку состояния). В диалогах
+        // потоков кнопки они ставятся только через эти два помощника.
+        private static readonly bool DialogHasCloseButton =
+            Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent("Windows.UI.Xaml.Controls.ContentDialog", "CloseButtonText");
+        private static readonly bool DialogHasDefaultButton =
+            Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent("Windows.UI.Xaml.Controls.ContentDialog", "DefaultButton");
+
+        // Кнопка «закрыть». Где CloseButtonText нет, её роль играет Secondary: ответ тогда
+        // Secondary, а не None, но все проверки ответа здесь смотрят только на Primary. Если
+        // Secondary уже занята, отдельной кнопки не будет — диалог закроет кнопка «Назад».
+        private static void SetDialogCloseButton(ContentDialog dialog, string text)
+        {
+            if (DialogHasCloseButton)
+            {
+                dialog.CloseButtonText = text;
+                return;
+            }
+            if (string.IsNullOrEmpty(dialog.SecondaryButtonText)) dialog.SecondaryButtonText = text;
+        }
+
+        // Кнопка по умолчанию — только подсветка и Enter; где её нет, обходимся без неё.
+        private static void SetDialogDefaultButton(ContentDialog dialog, ContentDialogButton button)
+        {
+            if (DialogHasDefaultButton) dialog.DefaultButton = button;
         }
 
         // Диалог внутри потока кнопки. Второй диалог поверх уже открытого система не
@@ -948,10 +978,10 @@ namespace VlessApp
                     {
                         Title = "Транспорт не поддерживается",
                         Content = $"Профиль «{_selectedProfile.Name}»: {badTransport}.\n\n" +
-                                  "Поддерживаются: TCP (в том числе XTLS-Vision), WebSocket и XHTTP/SplitHTTP.",
-                        CloseButtonText = "ОК"
+                                  "Поддерживаются: TCP (в том числе XTLS-Vision), WebSocket и XHTTP/SplitHTTP."
                     };
-                    await trDialog.ShowAsync();
+                    SetDialogCloseButton(trDialog, "ОК");
+                    await ShowFlowDialogAsync(trDialog, "транспорт не поддерживается");
                     StatusText.Text = "Подключение отменено (транспорт не поддерживается).";
                     return;
                 }
@@ -963,11 +993,11 @@ namespace VlessApp
                     {
                         Title = "Транспорт не поддерживается",
                         Content = "Транспорт gRPC пока не поддерживается данным приложением.\n\n" +
-                                  "Пожалуйста, выберите профиль с другим типом транспорта (например, TCP или XHTTP).",
-                        CloseButtonText = "ОК"
+                                  "Пожалуйста, выберите профиль с другим типом транспорта (например, TCP или XHTTP)."
                     };
+                    SetDialogCloseButton(grpcDialog, "ОК");
 
-                    await grpcDialog.ShowAsync();
+                    await ShowFlowDialogAsync(grpcDialog, "gRPC не поддерживается");
                     AppLog.W("  ОТКАЗ: транспорт gRPC не реализован");
                     StatusText.Text = "Подключение отменено (gRPC не поддерживается).";
                     return;
@@ -982,12 +1012,12 @@ namespace VlessApp
                     {
                         Title = "Шифр не поддерживается",
                         Content = $"Shadowsocks-шифр «{_selectedProfile.Method}» не реализован.\n\n" +
-                                  "Поддерживаются: chacha20-ietf-poly1305, aes-128-gcm, aes-192-gcm, aes-256-gcm.",
-                        CloseButtonText = "ОК"
+                                  "Поддерживаются: chacha20-ietf-poly1305, aes-128-gcm, aes-192-gcm, aes-256-gcm."
                     };
+                    SetDialogCloseButton(ssDialog, "ОК");
 
                     AppLog.W("  ОТКАЗ: шифр Shadowsocks «" + (_selectedProfile.Method ?? "?") + "» не реализован");
-                    await ssDialog.ShowAsync();
+                    await ShowFlowDialogAsync(ssDialog, "шифр Shadowsocks не поддерживается");
                     StatusText.Text = "Подключение отменено (шифр Shadowsocks не поддерживается).";
                     return;
                 }
@@ -1001,11 +1031,11 @@ namespace VlessApp
                         Content = "Транспорт XHTTP реализован лишь частично и работает не со всеми серверами. " +
                                   "Совместимость зависит от конфигурации сервера (режим и версия Reality). " +
                                   "Если подключение не установится — используйте профиль с другим транспортом.",
-                        PrimaryButtonText = "Всё равно подключиться",
-                        CloseButtonText = "Отмена"
+                        PrimaryButtonText = "Всё равно подключиться"
                     };
+                    SetDialogCloseButton(xhttpDialog, "Отмена");
 
-                    var choice = await xhttpDialog.ShowAsync();
+                    var choice = await ShowFlowDialogAsync(xhttpDialog, "ограниченная поддержка XHTTP");
                     if (choice != ContentDialogResult.Primary)
                     {
                         StatusText.Text = "Подключение отменено.";
@@ -1105,19 +1135,11 @@ namespace VlessApp
                 PrimaryButtonText = "Открыть настройки всё равно",
                 SecondaryButtonText = "Отмена"
             };
+            // По умолчанию — подождать: «всё равно» почти наверняка кончится ошибкой 691.
+            SetDialogDefaultButton(dialog, ContentDialogButton.Secondary);
 
-            ContentDialogResult choice;
-            try
-            {
-                choice = await dialog.ShowAsync();
-            }
-            catch (Exception ex)
-            {
-                // Второй диалог поверх уже открытого система не показывает, а бросает
-                // исключение. Без ответа пользователя настройки не открываем.
-                AppLog.W("  диалог «прежний туннель не завершился» не показан: " + ex.Message);
-                choice = ContentDialogResult.None;
-            }
+            // Не показан (поверх уже открытого) — ответа нет, и без него настройки не открываем.
+            var choice = await ShowFlowDialogAsync(dialog, "прежний туннель не завершился");
 
             bool anyway = choice == ContentDialogResult.Primary;
             AppLog.W(anyway
@@ -1168,15 +1190,17 @@ namespace VlessApp
                            : "другому серверу";
             AppLog.W("  идёт подключение к другому серверу — спрашиваю, отменить ли его (" + seen + ")");
 
-            // Только Primary/Secondary: CloseButtonText появился лишь в 15063.
-            var choice = await ShowFlowDialogAsync(new ContentDialog
+            var cancelDialog = new ContentDialog
             {
                 Title = "Идёт подключение",
                 Content = $"Сейчас идёт подключение к «{current}».\n\n" +
                           $"Отменить его и подключиться к «{profile.Name}»?",
                 PrimaryButtonText = "Отменить и подключиться",
                 SecondaryButtonText = "Не отменять"
-            }, "идёт подключение");
+            };
+            // По умолчанию — ничего не ломать.
+            SetDialogDefaultButton(cancelDialog, ContentDialogButton.Secondary);
+            var choice = await ShowFlowDialogAsync(cancelDialog, "идёт подключение");
 
             bool cancel = choice == ContentDialogResult.Primary;
             AppLog.W(cancel
@@ -1257,11 +1281,11 @@ namespace VlessApp
             {
                 Title = "VPN-профиль не обнаружен",
                 Content = "Добавьте профиль вручную в параметрах.",
-                PrimaryButtonText = "Открыть настройки",
-                CloseButtonText = "Закрыть"
+                PrimaryButtonText = "Открыть настройки"
             };
+            SetDialogCloseButton(dialog, "Закрыть");
 
-            var result = await dialog.ShowAsync();
+            var result = await ShowFlowDialogAsync(dialog, "VPN-профиль не обнаружен");
             if (result == ContentDialogResult.Primary)
             {
                 await Windows.System.Launcher.LaunchUriAsync(new Uri("ms-settings:network-vpn"));
