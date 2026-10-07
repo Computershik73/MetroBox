@@ -482,7 +482,7 @@ namespace VlessApp
                 AppLog.Section("ОТКЛЮЧЕНИЕ");
                 try
                 {
-                    await ForceDisconnectActiveProfileAsync();
+                    await _vpnManager.DisconnectOwnProfilesAsync();
 
                     var mine = await GetProfileAsync() as VpnPlugInProfile;
                     bool released = mine == null;
@@ -616,50 +616,11 @@ namespace VlessApp
                 AppLog.W("  настройки записаны, туннель поднимает фоновая задача (дальше — vpnlog.txt)");
                 _vpnManager.WriteSettings(_selectedProfile);
 
-                await ForceDisconnectActiveProfileAsync();
+                await _vpnManager.DisconnectOwnProfilesAsync();
                 await Task.Delay(700);
 
                 StatusText.Text = "Настройки применены...";
                 await Windows.System.Launcher.LaunchUriAsync(new Uri("ms-settings:network-vpn"));
-            }
-        }
-
-        public async Task<bool> ForceDisconnectActiveProfileAsync()
-        {
-            try
-            {
-                var agent = new Windows.Networking.Vpn.VpnManagementAgent();
-                var profiles = await agent.GetProfilesAsync();
-
-                if (profiles.Count == 0)
-                {
-                    System.Diagnostics.Debug.WriteLine("[VPN MGR] Профилей нет — отключать нечего.");
-                    return false;
-                }
-
-                bool any = false;
-                foreach (var p in profiles)
-                {
-                    try
-                    {
-                        var status = await agent.DisconnectProfileAsync(p);
-
-                        // Ответ системы раньше уходил в отладочный вывод, которого на
-                        // телефоне нет. Без него «кнопка не работает» было нечем объяснить.
-                        AppLog.W($"  отключение профиля '{p.ProfileName}': {status}");
-                        any = true;
-                    }
-                    catch (Exception ex)
-                    {
-                        AppLog.W($"  отключить профиль '{p.ProfileName}' не вышло: {ex.Message}");
-                    }
-                }
-                return any;
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"[VPN MGR ERROR] {ex.Message}");
-                return false;
             }
         }
 

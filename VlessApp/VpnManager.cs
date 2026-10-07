@@ -1,8 +1,11 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Threading.Tasks;
 using Windows.Networking.Vpn;
 using Windows.ApplicationModel;
+using VlessVpnTask;
 
 namespace VlessApp
 {
@@ -135,11 +138,28 @@ namespace VlessApp
             return null;
         }
 
+        // Первый из наших профилей — для тех мест, которым нужен «какой-нибудь наш»: есть
+        // ли профиль вообще, и запасной опрос состояния, когда замок туннеля не читается.
         public async Task<IVpnProfile> FindOwnProfileAsync()
         {
-            string fam = Package.Current.Id.FamilyName;
+            var all = await FindOwnProfilesAsync();
+            return all.Count > 0 ? all[0] : null;
+        }
+
+        // Последняя записанная ошибка перечисления профилей. Опрос состояния идёт раз в
+        // секунду, и одна и та же ошибка, записанная на каждом тике, за час вытеснила бы
+        // из журнала всё остальное — поэтому повтор не пишем.
+        private static string _lastProfilesError;
+
+        // ВСЕ профили, привязанные к нашему плагину. Профилей может быть несколько (у
+        // пользователя их два, и подключается он то к одному, то к другому), а прежний
+        // поиск возвращал первый — и отключение, и опрос состояния смотрели не туда.
+        public async Task<List<VpnPlugInProfile>> FindOwnProfilesAsync()
+        {
+            var result = new List<VpnPlugInProfile>();
             try
             {
+                string fam = Package.Current.Id.FamilyName;
                 var agent = new VpnManagementAgent();
                 var profiles = await agent.GetProfilesAsync();
 
@@ -167,21 +187,86 @@ namespace VlessApp
                 {
                     if (pr is VpnPlugInProfile plug)
                     {
-                        // СИСТЕМНЫЙ ФИКС: Если PFN пустой (баг ручного создания профиля в Windows 10 Mobile) 
+                        // СИСТЕМНЫЙ ФИКС: Если PFN пустой (баг ручного создания профиля в Windows 10 Mobile)
                         // или совпадает с нашим текущим PFN — это гарантированно наш рабочий профиль!
                         if (string.IsNullOrEmpty(plug.VpnPluginPackageFamilyName) ||
                             string.Equals(plug.VpnPluginPackageFamilyName, fam, StringComparison.OrdinalIgnoreCase))
                         {
-                            return pr;
+                            result.Add(plug);
                         }
                     }
                 }
+                _lastProfilesError = null;
             }
             catch (Exception ex)
             {
+                // Раньше ошибка уходила только в Debug.WriteLine, которого на телефоне нет,
+                // и диалог «VPN-профиль не обнаружен» было нечем объяснить.
                 Debug.WriteLine($"[PROFILE] GetProfilesAsync failed: {ex.Message}");
+                if (ex.Message != _lastProfilesError)
+                {
+                    _lastProfilesError = ex.Message;
+                    AppLog.W("[VPN-ПРОФИЛИ] список профилей системы не получен: " + ex.Message);
+                }
             }
-            return null;
+            return result;
+        }
+
+        // Сколько ждать ответа системы на отключение одного профиля. Пока плагин сидит
+        // внутри Connect, система не может передать ему Disconnect, и вызов висел по
+        // пять секунд и больше — а интерфейс всё это время молчал.
+        private static readonly TimeSpan DisconnectTimeout = TimeSpan.FromSeconds(8);
+
+        // Отключить все НАШИ профили — и только их. Прежний код отключал вообще все
+        // VPN-профили системы, включая чужие приложения и встроенные IKEv2/L2TP.
+        //
+        // Сначала флаг отмены: плагин, застрявший в Connect, увидит его сам, не дожидаясь,
+        // пока система сможет передать ему Disconnect. Потом просьбы к системе — все сразу,
+        // а не по очереди: последовательно они складывались по времени.
+        //
+        // Ответ «Ok» не значит, что процесс туннеля завершился: он ещё доделывает разбор.
+        // Дождаться его ухода — забота вызывающего (TunnelClient.WaitPluginGoneAsync).
+        public async Task<int> DisconnectOwnProfilesAsync()
+        {
+            TunnelContract.RequestAbort();
+
+            var mine = await FindOwnProfilesAsync();
+            if (mine.Count == 0)
+            {
+                AppLog.W("  своих VPN-профилей в системе нет — отключать нечего");
+                return 0;
+            }
+
+            await Task.WhenAll(mine.Select(p => DisconnectOneAsync(p)).ToArray());
+            return mine.Count;
+        }
+
+        private static async Task DisconnectOneAsync(VpnPlugInProfile profile)
+        {
+            string name;
+            try { name = profile.ProfileName; } catch { name = "?"; }
+
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                var op = new VpnManagementAgent().DisconnectProfileAsync(profile).AsTask();
+                if (await Task.WhenAny(op, Task.Delay(DisconnectTimeout)) != op)
+                {
+                    // Ответ может прийти позже, в том числе исключением. Без наблюдателя
+                    // оно всплыло бы «непрочитанным» при сборке мусора.
+                    var ignored = op.ContinueWith(t => { var x = t.Exception; },
+                        TaskContinuationOptions.OnlyOnFaulted);
+                    AppLog.W($"  отключение профиля '{name}': нет ответа ({sw.ElapsedMilliseconds} мс)");
+                    return;
+                }
+
+                var status = await op;
+                AppLog.W($"  отключение профиля '{name}': {status} ({sw.ElapsedMilliseconds} мс)");
+            }
+            catch (Exception ex)
+            {
+                AppLog.W($"  отключить профиль '{name}' не вышло: {ex.Message} ({sw.ElapsedMilliseconds} мс)");
+            }
         }
     }
 }
