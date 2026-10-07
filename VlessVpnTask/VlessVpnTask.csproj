@@ -135,6 +135,7 @@
     <Compile Include="NetDiag.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="SsConnection.cs" />
+    <Compile Include="TunnelContract.cs" />
     <Compile Include="Vision.cs" />
     <Compile Include="VlessConnection.cs" />
     <Compile Include="VlessVpnPlugin.cs" />

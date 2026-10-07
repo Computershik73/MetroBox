@@ -1,0 +1,264 @@
+using System;
+using System.IO;
+using Windows.Storage;
+
+namespace VlessVpnTask
+{
+    // Что видно о замке-файле из другого процесса.
+    public enum LockState
+    {
+        // Проверить не удалось. По этому значению ничего не решаем — только откатываемся
+        // к прежним признакам.
+        Unknown = 0,
+
+        // Файл держит живой процесс.
+        Held = 1,
+
+        // Файла нет, или его никто не держит: процесс-хозяин мёртв.
+        Free = 2,
+    }
+
+    // Снимок сеанса туннеля, который плагин публикует для приложения.
+    public sealed class TunnelState
+    {
+        public int Sid { get; set; }
+        public int Gen { get; set; }
+        public long Pid { get; set; }
+
+        // connecting | up | failed | down — см. TunnelContract.Phase*.
+        public string Phase { get; set; } = "";
+        public string Why { get; set; } = "";
+        public string Host { get; set; } = "";
+        public string Name { get; set; } = "";
+
+        // app — подключение набрано из приложения; system — всё остальное (центр
+        // уведомлений, повторный набор системой). Только для журнала и подписей.
+        public string Origin { get; set; } = "";
+        public long AtUtcTicks { get; set; }
+    }
+
+    // Договор между приложением и процессом туннеля. Это два разных процесса одного
+    // пакета; общего у них только папка LocalFolder и LocalSettings, поэтому весь обмен
+    // идёт через них.
+    //
+    // Главный признак жизни — замки-файлы. Каждый процесс держит свой файл открытым с
+    // FileShare.None всю свою жизнь и никогда не закрывает его явно, так что освободиться
+    // файл может только со смертью процесса. Другой процесс пробует его открыть: не
+    // открывается — хозяин жив, открылся — хозяина нет. Флагам в LocalSettings верить так
+    // нельзя: убитый процесс не успевает их снять.
+    public static class TunnelContract
+    {
+        public static string AppLockName => "app.alive";
+        public static string PluginLockName => "plugin.alive";
+
+        public static string PhaseConnecting => "connecting";
+        public static string PhaseUp => "up";
+        public static string PhaseFailed => "failed";
+        public static string PhaseDown => "down";
+
+        private const string StateKey = "s_State";
+        private const string AbortAtKey = "s_AbortAt";
+        private const string DialSidKey = "s_DialSid";
+        private const string DialAtKey = "s_DialAt";
+        private const string ConsumedSidKey = "s_ConsumedSid";
+        private const string EndRequestedAtKey = "s_EndRequestedAt";
+        private const string IpCacheKey = "v_IpCache";
+
+        // Набор из приложения считается своим, если плагин дошёл до Connect не позже
+        // этого срока: дальше пользователь мог уже уйти, а система — набрать сама.
+        private static readonly TimeSpan DialFreshness = TimeSpan.FromSeconds(120);
+
+        private static Windows.Foundation.Collections.IPropertySet Settings
+        {
+            get { return ApplicationData.Current.LocalSettings.Values; }
+        }
+
+        // ===================== замки-файлы =====================
+
+        public static LockState ProbeLock(string fileName)
+        {
+            string path;
+            try { path = Path.Combine(ApplicationData.Current.LocalFolder.Path, fileName); }
+            catch { return LockState.Unknown; }
+
+            try
+            {
+                // Только на чтение и никому не мешая: если хозяин держит файл монопольно,
+                // открытие упадёт с нарушением совместного доступа.
+                using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    return LockState.Free;
+                }
+            }
+            catch (FileNotFoundException) { return LockState.Free; }
+            catch (IOException ex) when ((ex.HResult & 0xFFFF) == 32)   // ERROR_SHARING_VIOLATION
+            {
+                return LockState.Held;
+            }
+            catch { return LockState.Unknown; }
+        }
+
+        // Занять свой замок на всю жизнь процесса. Возвращённый поток нельзя закрывать:
+        // его закроет только смерть процесса. Null — занять не удалось (например, другой
+        // процесс как раз проверял файл); вызывающий повторит позже.
+        internal static FileStream TryHoldLock(string fileName)
+        {
+            try
+            {
+                string path = Path.Combine(ApplicationData.Current.LocalFolder.Path, fileName);
+                return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch { return null; }
+        }
+
+        // ===================== состояние сеанса (пишет плагин) =====================
+
+        public static TunnelState ReadState()
+        {
+            try
+            {
+                var c = Settings[StateKey] as ApplicationDataCompositeValue;
+                if (c == null) return null;
+                return new TunnelState
+                {
+                    Sid = (c["Sid"] as int?) ?? 0,
+                    Gen = (c["Gen"] as int?) ?? 0,
+                    Pid = (c["Pid"] as long?) ?? 0,
+                    Phase = (c["Phase"] as string) ?? "",
+                    Why = (c["Why"] as string) ?? "",
+                    Host = (c["Host"] as string) ?? "",
+                    Name = (c["Name"] as string) ?? "",
+                    Origin = (c["Origin"] as string) ?? "",
+                    AtUtcTicks = (c["AtUtcTicks"] as long?) ?? 0,
+                };
+            }
+            catch { return null; }
+        }
+
+        // Одним присваиванием составного значения: читатель в другом процессе не увидит
+        // половину старого состояния и половину нового.
+        public static void WriteState(TunnelState s)
+        {
+            if (s == null) return;
+            try
+            {
+                var c = new ApplicationDataCompositeValue();
+                c["Sid"] = s.Sid;
+                c["Gen"] = s.Gen;
+                c["Pid"] = s.Pid;
+                c["Phase"] = s.Phase ?? "";
+                c["Why"] = s.Why ?? "";
+                c["Host"] = s.Host ?? "";
+                c["Name"] = s.Name ?? "";
+                c["Origin"] = s.Origin ?? "";
+                c["AtUtcTicks"] = s.AtUtcTicks != 0 ? s.AtUtcTicks : DateTime.UtcNow.Ticks;
+                Settings[StateKey] = c;
+            }
+            catch { }
+        }
+
+        // ===================== отмена (пишет приложение) =====================
+
+        // «Брось любое подключение, начатое раньше этого момента». Пишется ДО просьбы к
+        // системе отключить профиль: пока плагин сидит внутри Connect, система своё
+        // Disconnect ему не передаёт, и без флага он дожидался бы конца всех попыток.
+        // Устаревший флаг новый сеанс не трогает — сравнивается со временем его начала.
+        public static void RequestAbort()
+        {
+            try { Settings[AbortAtKey] = DateTime.UtcNow.Ticks; } catch { }
+        }
+
+        public static long ReadAbortAtTicks()
+        {
+            try { return (Settings[AbortAtKey] as long?) ?? 0; } catch { return 0; }
+        }
+
+        // ===================== номер набора (пишет приложение) =====================
+
+        // Записывается последним, после всех v_*: плагин, увидевший новый номер, видит и
+        // настройки, к которым он относится.
+        public static int BeginDial()
+        {
+            try
+            {
+                int sid = ((Settings[DialSidKey] as int?) ?? 0) + 1;
+                Settings[DialAtKey] = DateTime.UtcNow.Ticks;
+                Settings[DialSidKey] = sid;
+                return sid;
+            }
+            catch { return 0; }
+        }
+
+        public static int ReadDialSid()
+        {
+            try { return (Settings[DialSidKey] as int?) ?? 0; } catch { return 0; }
+        }
+
+        // Плагин в начале Connect: набирало ли это подключение приложение. Набор
+        // «расходуется» — второй Connect по тому же номеру уже считается системным.
+        public static bool ConsumeDial(out int sid)
+        {
+            sid = 0;
+            try
+            {
+                int dial = (Settings[DialSidKey] as int?) ?? 0;
+                int consumed = (Settings[ConsumedSidKey] as int?) ?? 0;
+                long at = (Settings[DialAtKey] as long?) ?? 0;
+                sid = dial;
+                if (dial <= consumed) return false;
+                Settings[ConsumedSidKey] = dial;
+                return DateTime.UtcNow - new DateTime(at, DateTimeKind.Utc) < DialFreshness;
+            }
+            catch { return false; }
+        }
+
+        // ===================== конец сеанса по закрытию приложения (пишет плагин) =====================
+
+        public static void MarkEndRequested()
+        {
+            try { Settings[EndRequestedAtKey] = DateTime.UtcNow.Ticks; } catch { }
+        }
+
+        public static long ReadEndRequestedAtTicks()
+        {
+            try { return (Settings[EndRequestedAtKey] as long?) ?? 0; } catch { return 0; }
+        }
+
+        // ===================== адреса серверов по имени хоста =====================
+
+        // Раньше кэш был один на всех: при смене сервера в нём лежал адрес прежнего, и
+        // когда DNS не отвечал, туннель шёл не туда. Теперь адрес хранится при своём имени.
+        public static void CacheServerIp(string host, string ip)
+        {
+            if (string.IsNullOrEmpty(host) || string.IsNullOrEmpty(ip)) return;
+            try
+            {
+                var c = Settings[IpCacheKey] as ApplicationDataCompositeValue ?? new ApplicationDataCompositeValue();
+                c[host.Trim().ToLowerInvariant()] = ip;
+                Settings[IpCacheKey] = c;
+            }
+            catch { }
+        }
+
+        public static string ReadCachedServerIp(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return null;
+            try
+            {
+                var c = Settings[IpCacheKey] as ApplicationDataCompositeValue;
+                if (c == null) return null;
+                return c[host.Trim().ToLowerInvariant()] as string;
+            }
+            catch { return null; }
+        }
+
+        // ===================== прочее =====================
+
+        // Номер процесса — чтобы в журналах было видно, какой процесс что делал.
+        public static long CurrentProcessId()
+        {
+            try { return Windows.System.Diagnostics.ProcessDiagnosticInfo.GetForCurrentProcess().ProcessId; }
+            catch { return 0; }
+        }
+    }
+}
