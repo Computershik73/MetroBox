@@ -214,16 +214,19 @@ namespace VlessVpnTask
         // открыть настройки, а процесс всё ещё дозванивался до прежнего сервера. Поэтому:
         //  - у Connect общий бюджет 25 с (меньше нельзя: AmneziaWG с тремя попытками
         //    рукопожатия по 5 с в него едва укладывается);
-        //  - пока он идёт, раз в 250 мс смотрим флаг отмены от приложения: s_AbortAt
-        //    позже начала этого Connect значит «брось, пользователь передумал»;
+        //  - пока он идёт, раз в 250 мс смотрим флаг отмены от приложения: номер
+        //    s_AbortSeq вырос с начала этого Connect — значит «брось, пользователь передумал»;
         //  - выход из Connect всегда попадает в журнал с длительностью и исходом.
+        //
+        // Бюджет меряется секундомером процесса, а не часами: шаг системного времени
+        // (синхронизация по сети оператора) посреди Connect обнулял бюджет или растягивал его.
 
         private const int ConnectBudgetMs = 25000;
         private const int AbortPollMs = 250;
 
         private System.Threading.CancellationTokenSource _connectCts;
         private System.Threading.Timer _abortPoll;
-        private DateTime _connectStartedUtc;
+        private Stopwatch _connectClock = Stopwatch.StartNew();
 
         // Connect отменён приложением (флагом s_AbortAt) или Disconnect пришёл посреди него.
         private volatile bool _connectAborted;
@@ -238,14 +241,18 @@ namespace VlessVpnTask
         {
             System.Threading.Interlocked.Increment(ref ConnectInFlight);
             var sw = Stopwatch.StartNew();
-            _connectStartedUtc = DateTime.UtcNow;
+            _connectClock = sw;
             _connectAborted = false;
+
+            // Номер просьбы об отмене на момент начала: отменяет только просьба, пришедшая
+            // после него. Читаем первым делом, чтобы не пропустить пришедшую посреди Connect.
+            long abortSeq = TunnelContract.ReadAbortSeq();
 
             // Прежний Connect, если он вдруг ещё идёт, новому только мешает: отменяем его.
             var cts = new System.Threading.CancellationTokenSource(ConnectBudgetMs);
             var previous = System.Threading.Interlocked.Exchange(ref _connectCts, cts);
             try { previous?.Cancel(); } catch { }
-            StartAbortPoll(cts, _connectStartedUtc.Ticks);
+            StartAbortPoll(cts, abortSeq);
 
             try
             {
@@ -265,7 +272,7 @@ namespace VlessVpnTask
             }
         }
 
-        private void StartAbortPoll(System.Threading.CancellationTokenSource cts, long startedTicks)
+        private void StartAbortPoll(System.Threading.CancellationTokenSource cts, long baselineSeq)
         {
             StopAbortPoll();
             try
@@ -273,9 +280,17 @@ namespace VlessVpnTask
                 _abortPoll = new System.Threading.Timer(_ =>
                 {
                     if (cts.IsCancellationRequested) return;
-                    if (TunnelContract.ReadAbortAtTicks() <= startedTicks) return;
+                    long seq = TunnelContract.ReadAbortSeq();
+                    if (seq <= baselineSeq) return;
                     _connectAborted = true;
-                    FileLog.Important("[ABORT] отмена по просьбе приложения");
+                    string at = "";
+                    long atTicks = TunnelContract.ReadAbortAtTicks();
+                    if (atTicks > 0)
+                    {
+                        try { at = ", " + new DateTime(atTicks, DateTimeKind.Utc).ToLocalTime().ToString("HH:mm:ss.fff"); }
+                        catch { }
+                    }
+                    FileLog.Important($"[ABORT] отмена по просьбе приложения (№{seq}{at})");
                     try { cts.Cancel(); } catch { }
                 }, null, AbortPollMs, AbortPollMs);
             }
@@ -302,7 +317,7 @@ namespace VlessVpnTask
         // Сколько бюджета Connect осталось, мс (не меньше нуля).
         private int RemainingBudgetMs()
         {
-            double left = ConnectBudgetMs - (DateTime.UtcNow - _connectStartedUtc).TotalMilliseconds;
+            long left = ConnectBudgetMs - _connectClock.ElapsedMilliseconds;
             return left <= 0 ? 0 : (int)left;
         }
 
@@ -1607,7 +1622,10 @@ namespace VlessVpnTask
         // Проба стоит рукопожатия и пары килобайт, а на телефоне трафик считают.
         // Адрес интерфейса смотрим каждый тик, туннель прощупываем раз в три минуты.
         private const int ProbeMinIntervalMs = 3 * 60 * 1000;
-        private DateTime _lastProbeAt = DateTime.MinValue;
+
+        // Когда была последняя проба — по секундомеру процесса (0 — ещё не было). По часам
+        // шаг системного времени назад откладывал следующую пробу на величину шага.
+        private long _lastProbeTimestamp;
 
         // Две цели: одна может быть закрыта у самого сервера, и тогда здоровый
         // туннель выглядел бы мёртвым, а сторож рвал бы живые соединения.
@@ -1727,7 +1745,7 @@ namespace VlessVpnTask
             StopWatchdog();
             _probeFails = 0;
             _probeLogged = false;
-            _lastProbeAt = DateTime.MinValue;   // новое подключение проверяем на первом же тике
+            _lastProbeTimestamp = 0;   // новое подключение проверяем на первом же тике
             try
             {
                 _watchdog = new System.Threading.Timer(
@@ -1764,8 +1782,10 @@ namespace VlessVpnTask
 
                 // AmneziaWG держит себя сам (keepalive + рехендшейк), пробовать нечего.
                 if (_config == null || _awgEngine != null) return;
-                if ((DateTime.UtcNow - _lastProbeAt).TotalMilliseconds < ProbeMinIntervalMs) return;
-                _lastProbeAt = DateTime.UtcNow;
+                long now = Stopwatch.GetTimestamp();
+                if (_lastProbeTimestamp != 0 &&
+                    (now - _lastProbeTimestamp) * 1000 / Stopwatch.Frequency < ProbeMinIntervalMs) return;
+                _lastProbeTimestamp = now;
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 bool alive = false;
@@ -1827,16 +1847,16 @@ namespace VlessVpnTask
                     "HEAD / HTTP/1.1\r\nHost: " + string.Join(".", targetIp) + "\r\nConnection: close\r\n\r\n");
                 await conn.WriteUnderlyingAsync(req);
 
-                var deadline = DateTime.UtcNow.AddMilliseconds(ProbeBudgetMs);
+                var waited = Stopwatch.StartNew();
                 var read = conn.ReadPayloadAsync();
                 while (!_disconnected)
                 {
-                    var left = deadline - DateTime.UtcNow;
-                    if (left <= TimeSpan.Zero) return false;
+                    long left = ProbeBudgetMs - waited.ElapsedMilliseconds;
+                    if (left <= 0) return false;
 
                     // Одно чтение в работе за раз: брошенное чтение унесло бы с собой
                     // уже полученный ответ и потом всплыло непрочитанной ошибкой.
-                    if (await Task.WhenAny(read, Task.Delay(left)) != read) return false;
+                    if (await Task.WhenAny(read, Task.Delay((int)left)) != read) return false;
 
                     byte[] payload = read.Result;
                     if (payload == null) return false;          // поток закрыт — ответа нет

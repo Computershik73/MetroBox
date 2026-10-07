@@ -58,6 +58,7 @@ namespace VlessVpnTask
 
         private const string StateKey = "s_State";
         private const string AbortAtKey = "s_AbortAt";
+        private const string AbortSeqKey = "s_AbortSeq";
         private const string DialSidKey = "s_DialSid";
         private const string DialAtKey = "s_DialAt";
         private const string ConsumedSidKey = "s_ConsumedSid";
@@ -178,15 +179,35 @@ namespace VlessVpnTask
 
         // ===================== отмена (пишет приложение) =====================
 
-        // «Брось любое подключение, начатое раньше этого момента». Пишется ДО просьбы к
-        // системе отключить профиль: пока плагин сидит внутри Connect, система своё
-        // Disconnect ему не передаёт, и без флага он дожидался бы конца всех попыток.
-        // Устаревший флаг новый сеанс не трогает — сравнивается со временем его начала.
+        // «Брось подключение, которое идёт сейчас». Пишется ДО просьбы к системе отключить
+        // профиль: пока плагин сидит внутри Connect, система своё Disconnect ему не
+        // передаёт, и без флага он дожидался бы конца всех попыток.
+        //
+        // Сам сигнал — номер s_AbortSeq, который только растёт. Плагин запоминает его в
+        // начале Connect и бросает подключение, когда номер вырос; устаревшая просьба новый
+        // сеанс поэтому не трогает. Раньше сигналом было время записи, и его сравнивали со
+        // временем начала Connect — часами двух разных процессов. Шаг часов назад
+        // (синхронизация времени по сети оператора, ручная правка) заставлял свежие
+        // подключения отменять себя, а шаг вперёд — пропускать настоящую отмену. Время
+        // s_AbortAt пишется по-прежнему, но только для журналов. Номер увеличивает одно
+        // приложение, поэтому прочитать-прибавить-записать здесь достаточно.
         public static void RequestAbort()
         {
-            try { Settings[AbortAtKey] = DateTime.UtcNow.Ticks; } catch { }
+            try
+            {
+                long seq = ((Settings[AbortSeqKey] as long?) ?? 0) + 1;
+                Settings[AbortAtKey] = DateTime.UtcNow.Ticks;
+                Settings[AbortSeqKey] = seq;
+            }
+            catch { }
         }
 
+        public static long ReadAbortSeq()
+        {
+            try { return (Settings[AbortSeqKey] as long?) ?? 0; } catch { return 0; }
+        }
+
+        // Только для журнала: когда (по часам приложения) пришла последняя просьба.
         public static long ReadAbortAtTicks()
         {
             try { return (Settings[AbortAtKey] as long?) ?? 0; } catch { return 0; }

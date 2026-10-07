@@ -23,14 +23,17 @@ namespace VlessVpnTask
         private static readonly List<BackgroundTaskDeferral> _deferrals = new List<BackgroundTaskDeferral>();
         private static int _activations;
 
-        // Момент последней активации (UTC, тики). long на ARM пишется не атомарно —
-        // только через Interlocked.
+        // Момент последней активации по секундомеру процесса (Stopwatch.GetTimestamp), а не
+        // по часам: шаг системного времени назад (синхронизация по сети оператора) делал
+        // «прошло с активации» отрицательным, и выход откладывался на величину шага — всё это
+        // время процесс держал plugin.alive, а приложение ждало его ухода. long на ARM
+        // пишется не атомарно — только через Interlocked.
         private static long _lastActivationTicks;
 
         public void Run(IBackgroundTaskInstance taskInstance)
         {
             FileLog.Init();
-            System.Threading.Interlocked.Exchange(ref _lastActivationTicks, DateTime.UtcNow.Ticks);
+            System.Threading.Interlocked.Exchange(ref _lastActivationTicks, Stopwatch.GetTimestamp());
 
             // Deferral берём на КАЖДУЮ активацию и держим до выхода процесса.
             var deferral = taskInstance.GetDeferral();
@@ -186,8 +189,8 @@ namespace VlessVpnTask
                 _exitPending = false;
                 reason = _exitReason;
 
-                long sinceActivationMs = (DateTime.UtcNow.Ticks - System.Threading.Interlocked.Read(ref _lastActivationTicks))
-                                         / TimeSpan.TicksPerMillisecond;
+                long sinceActivationMs = (Stopwatch.GetTimestamp() - System.Threading.Interlocked.Read(ref _lastActivationTicks))
+                                         * 1000 / Stopwatch.Frequency;
 
                 if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectInFlight) > 0)
                     why = "выполняется Connect";
@@ -208,7 +211,10 @@ namespace VlessVpnTask
                     // Проверяем ещё раз, когда окно в 2 с закроется. Номер подключения
                     // остаётся прежним, так что пришедший за это время Connect выход отменит.
                     why = $"последняя активация {sinceActivationMs} мс назад";
-                    recheckMs = (int)(ActivationQuietMs - sinceActivationMs) + 100;
+                    // В пределах [100, 2100] мс, что бы ни показал счёт: перепроверка не должна
+                    // откладывать выход дольше одного окна.
+                    long wait = ActivationQuietMs - Math.Max(0, sinceActivationMs) + 100;
+                    recheckMs = (int)Math.Max(100, Math.Min(ActivationQuietMs + 100, wait));
                     try
                     {
                         _exitTimer.Change(recheckMs, System.Threading.Timeout.Infinite);
