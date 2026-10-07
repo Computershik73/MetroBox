@@ -235,10 +235,6 @@ namespace VlessVpnTask
         private int _sid;
         private string _origin = "";
         private string _sessionHost = "";
-
-        // Адрес из кэша прежней версии, которым пришлось воспользоваться в этом Connect.
-        // В новый кэш он попадает, только когда туннель с ним действительно поднялся.
-        private string _legacyIpHost, _legacyIp;
         private string _sessionName = "";
 
         public void Connect(VpnChannel channel)
@@ -813,14 +809,6 @@ namespace VlessVpnTask
 
                 if (!cancelled)
                 {
-                    // Адрес из прежней версии довёл туннель до конца — теперь он проверен.
-                    if (_legacyIp != null && string.Equals(ServerIp, _legacyIp, StringComparison.Ordinal))
-                    {
-                        TunnelContract.CacheServerIp(_legacyIpHost, _legacyIp);
-                        FileLog.Important($"[DNS] адрес из прежней версии подтвердился — сохранил для {_legacyIpHost}: {_legacyIp}");
-                    }
-                    _legacyIpHost = null; _legacyIp = null;
-
                     SetTunnelUp(true);
                     if (withWatchdog) StartWatchdog();
                     PublishTile();
@@ -1539,7 +1527,6 @@ namespace VlessVpnTask
             if (string.IsNullOrEmpty(host))
                 throw new Exception("Не задан адрес сервера.");
 
-            _legacyIpHost = null; _legacyIp = null;
             string cached = TunnelContract.ReadCachedServerIp(host);
             if (IsTunnelFakeIp(cached)) cached = null;
 
@@ -1569,8 +1556,7 @@ namespace VlessVpnTask
             string legacy = ReadLegacyServerIpCandidate(host);
             if (legacy != null)
             {
-                _legacyIpHost = host; _legacyIp = legacy;
-                FileLog.Important($"{tag} DNS не ответил, в новом кэше адреса {host} нет — пробую адрес из прежней версии ({legacy}); сохраню, если туннель с ним поднимется.");
+                FileLog.Important($"{tag} DNS не ответил, в новом кэше адреса {host} нет — пробую адрес из прежней версии ({legacy}), только для этого подключения.");
                 return legacy;
             }
 
@@ -1583,8 +1569,9 @@ namespace VlessVpnTask
         // Верить ему до конца нельзя. Прежний ключ v_LastServerIpFor записывал только путь
         // VLESS, а путь AmneziaWG писал v_LastServerIp и имя не обновлял — пара «имя → адрес»
         // могла разойтись. Поэтому адрес не считается «сохранённым» (DNS успевает три
-        // попытки, а не одну) и в новый кэш попадает только после того, как туннель с ним
-        // действительно поднялся (см. MarkUp). Неверный адрес так и не прилипает.
+        // попытки, а не одну) и в новый кэш не попадает никогда: подтвердить его нечем — в
+        // прямом режиме (xhttp, ws, Vision, Shadowsocks) туннель поднимается, вообще не
+        // обращаясь к серверу. Новый кэш наполнит первый же удачный ответ DNS.
         private static string ReadLegacyServerIpCandidate(string host)
         {
             string legacy = TunnelContract.ReadLegacyServerIp(host);
