@@ -192,7 +192,31 @@ namespace VlessVpnTask
         internal bool IsConnected { get; private set; }
         internal bool SessionEnded => _disconnected;
 
+        // Канал текущего сеанса — для отмены задачи системой: остановить надо именно его.
+        internal VpnChannel CurrentChannel => _channel;
+
+        // Сколько Connect выполняется прямо сейчас и сколько их уже завершилось в этом
+        // процессе (любым исходом). Фоновая задача по ним решает, можно ли выходить:
+        // пока Connect на стеке, выход убил бы его на середине, а до первого завершённого
+        // Connect процесс только что родился и ждёт своего подключения.
+        internal static int ConnectInFlight;
+        internal static int ConnectsFinished;
+
         public void Connect(VpnChannel channel)
+        {
+            System.Threading.Interlocked.Increment(ref ConnectInFlight);
+            try
+            {
+                ConnectCore(channel);
+            }
+            finally
+            {
+                System.Threading.Interlocked.Decrement(ref ConnectInFlight);
+                System.Threading.Interlocked.Increment(ref ConnectsFinished);
+            }
+        }
+
+        private void ConnectCore(VpnChannel channel)
         {
             FileLog.W("[VPN PLUGIN] Connect() запущен.");
 

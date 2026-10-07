@@ -15,7 +15,6 @@ namespace VlessVpnTask
         private static readonly VlessVpnPlugin _plugin = new VlessVpnPlugin();
         private static readonly object _gate = new object();
         private static bool _wired;
-        private static volatile bool _exiting;
 
         // Отсрочки ВСЕХ активаций процесса. Раньше была одна статическая переменная, и
         // каждая новая активация затирала прежнюю отсрочку: та так и оставалась
@@ -24,9 +23,14 @@ namespace VlessVpnTask
         private static readonly List<BackgroundTaskDeferral> _deferrals = new List<BackgroundTaskDeferral>();
         private static int _activations;
 
+        // Момент последней активации (UTC, тики). long на ARM пишется не атомарно —
+        // только через Interlocked.
+        private static long _lastActivationTicks;
+
         public void Run(IBackgroundTaskInstance taskInstance)
         {
             FileLog.Init();
+            System.Threading.Interlocked.Exchange(ref _lastActivationTicks, DateTime.UtcNow.Ticks);
 
             // Deferral берём на КАЖДУЮ активацию и держим до выхода процесса.
             var deferral = taskInstance.GetDeferral();
@@ -42,6 +46,7 @@ namespace VlessVpnTask
             // Замок жизни процесса — до того, как плагин начнёт работу: приложение должно
             // видеть процесс туннеля с самого его рождения. Повторные вызовы ничего не делают.
             HoldPluginLock();
+            StartReaper();
 
             // Подписку на Disconnected делаем один раз на процесс.
             lock (_gate)
@@ -85,76 +90,192 @@ namespace VlessVpnTask
             }
             catch (Exception ex)
             {
+                // Живой сеанс из-за сбоя одного события не гасим: если туннель поднят,
+                // правило выхода само откажется.
                 FileLog.Important($"[BG TASK ERROR] ProcessEventAsync кинул исключение: {ex.Message}");
-                TearDownAndExit();
+                RequestExit("ошибка ProcessEventAsync");
             }
         }
 
         private void OnCanceled(IBackgroundTaskInstance sender, BackgroundTaskCancellationReason reason)
         {
             FileLog.Important($"[BG TASK] Отмена задачи системой, причина: {reason}");
-            try { _plugin.Disconnect(null); } catch { }
-            TearDownAndExit();
+
+            // Раньше сюда передавался null, и канал оставался нетронутым: система узнавала
+            // о конце сеанса только по смерти процесса. Останавливаем канал текущего сеанса.
+            try { _plugin.Disconnect(_plugin.CurrentChannel); }
+            catch (Exception ex) { FileLog.Important($"[BG TASK] Disconnect при отмене не удался: {ex.Message}"); }
+            RequestExit("отмена системой");
         }
 
         private void OnPluginDisconnected()
         {
-            FileLog.Important("[BG TASK] Плагин сообщил об отключении — завершаем процесс.");
-            TearDownAndExit();
+            // Ресурсы плагин к этому моменту уже освободил сам — остаётся только выход.
+            FileLog.Important("[BG TASK] Плагин сообщил об отключении — прошу выход процесса.");
+            RequestExit("отключение");
         }
 
-        // Единственная точка выхода. Гарантирует, что процесс умрёт чисто и
-        // освободит ResourceGroup 'tunnel' + loopback-транспорт, чтобы СЛЕДУЮЩЕЕ
-        // подключение поднялось без ошибки 691.
-        private static void TearDownAndExit()
+        // ===================== выход процесса =====================
+        //
+        // Процесс должен уйти, как только туннеля в нём больше нет: пока он жив, он держит
+        // ресурсы туннеля и plugin.alive, и следующее подключение упиралось в него
+        // (ошибка 691). Но уйти не вовремя ещё хуже — убить подключение, которое система
+        // как раз привела в этот же процесс.
+        //
+        // Прежняя схема (флаг _exiting + номер подключения) имела дыру: второй запрос
+        // выхода в окне ожидания молча отбрасывался, первый потом «отступал» из-за нового
+        // подключения, и выход не назначался уже никогда — процесс оставался висеть без
+        // туннеля. Теперь решение принимается только по состоянию в момент срабатывания:
+        // RequestExit взводит (или перевзводит) один таймер, а таймер выходит, только если
+        // Connect не выполняется, туннель не поднят, новых подключений с момента запроса не
+        // было и последняя активация была больше 2 с назад. Иначе — запись в журнал и
+        // ничего: кто поднимет новый сеанс, тот при его конце и попросит выход снова.
+        //
+        // Порядок выхода проверен на телефоне в 1.4.0.2 и не меняется: запись в журнал,
+        // затем Complete() ВСЕХ отсрочек, затем CoreApplication.Exit(). Complete() — это
+        // разрешение системе убить процесс, поэтому оно идёт последним перед выходом:
+        // прежний порядок (сначала Complete, потом ожидание) процесс переживал не всегда,
+        // запись в журнале обрывалась на середине Disconnect.
+        //
+        // Всё это идёт на потоке таймера, а не на потоке платформы: пока мы держим её
+        // вызов, она ждёт его возврата.
+
+        private const int ExitDelayMs = 1250;
+        private const int ActivationQuietMs = 2000;
+
+        private static System.Threading.Timer _exitTimer;
+        private static bool _exitPending;     // таймер взведён и ещё не сработал
+        private static bool _exitStarted;     // решение выйти принято, назад дороги нет
+        private static string _exitReason;
+        private static int _exitGeneration;   // номер подключения в момент запроса
+
+        internal static void RequestExit(string reason)
         {
-            if (_exiting) return;
-            _exiting = true;
-
-            try { FileLog.Important("[BG TASK] TearDown: гашу плагин."); } catch { }
-
-            // Запоминаем, какое подключение гасим: если за время ожидания придёт новое
-            // подключение, выходить будет нельзя.
-            int generation = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration);
-
-            // 1) синхронно освобождаем ресурсы плагина (сокеты, движок, loopback)
-            try { _plugin.Disconnect(null); } catch { }
-
-            // 2) выход уводим в сторону от потока, на котором система вызвала Disconnect:
-            //    пока мы на нём спим, платформа ждёт возврата из собственного вызова.
-            //
-            //    И deferral завершаем ПОСЛЕДНИМ. Complete() — это разрешение системе убить
-            //    процесс, а до него нужно успеть закрыть сокеты и дописать журнал. Прежний
-            //    порядок (сначала Complete, потом ожидание) процесс переживал не всегда: в
-            //    журнале телефона видно, как запись обрывается на середине Disconnect, и
-            //    следующее подключение падало с ошибкой 691 — ресурсы туннеля остались за
-            //    убитым процессом.
-            System.Threading.Tasks.Task.Run(async () =>
+            lock (_gate)
             {
-                try { await System.Threading.Tasks.Task.Delay(1250); } catch { }
-
-                // Пока процесс дозакрывался, система пришла с новым подключением — в тот
-                // же процесс. Выход сейчас убил бы свежий туннель на середине подъёма.
-                // Туннель закрыли приложением и сразу открыли снова — ровно так и бывает.
-                if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration) != generation)
+                if (_exitStarted) return;
+                _exitReason = reason;
+                _exitGeneration = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration);
+                _exitPending = true;
+                try
                 {
-                    try { FileLog.Important("[BG TASK] TearDown отменён: пока процесс закрывался, пришло новое подключение."); } catch { }
-
-                    // Отсрочки не трогаем: они все завершатся при настоящем выходе.
-                    _exiting = false;
-                    return;
+                    if (_exitTimer == null)
+                        _exitTimer = new System.Threading.Timer(_ => OnExitTimer(), null, ExitDelayMs, System.Threading.Timeout.Infinite);
+                    else
+                        _exitTimer.Change(ExitDelayMs, System.Threading.Timeout.Infinite);
                 }
-
-                try { FileLog.Important("[BG TASK] TearDown: отпускаю задачу и выхожу."); } catch { }
-
-                CompleteAllDeferrals();
-
-                try { Windows.ApplicationModel.Core.CoreApplication.Exit(); }
                 catch (Exception ex)
                 {
-                    try { FileLog.Important($"[BG TASK] CoreApplication.Exit не удался: {ex.Message}"); } catch { }
+                    _exitPending = false;
+                    FileLog.Important($"[BG TASK] Не удалось завести таймер выхода: {ex.Message}");
+                    return;
                 }
-            });
+            }
+            FileLog.Important($"[BG TASK] Запрошен выход ({reason}) — решу через {ExitDelayMs} мс.");
+        }
+
+        private static void OnExitTimer()
+        {
+            string reason;
+            string why = null;
+            int recheckMs = 0;
+
+            lock (_gate)
+            {
+                if (_exitStarted || !_exitPending) return;
+                _exitPending = false;
+                reason = _exitReason;
+
+                long sinceActivationMs = (DateTime.UtcNow.Ticks - System.Threading.Interlocked.Read(ref _lastActivationTicks))
+                                         / TimeSpan.TicksPerMillisecond;
+
+                if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectInFlight) > 0)
+                    why = "выполняется Connect";
+                else if (_plugin.IsConnected)
+                    why = "туннель поднят";
+                else if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration) != _exitGeneration)
+                    why = "после запроса пришло новое подключение";
+                else if (sinceActivationMs < ActivationQuietMs)
+                {
+                    // Система только что подняла нас новым событием; его Connect, возможно,
+                    // ещё не успел начаться. Но и бросать запрос нельзя: отключение само
+                    // приходит активацией, и тогда этот случай — правило, а не исключение.
+                    // Проверяем ещё раз, когда окно в 2 с закроется. Номер подключения
+                    // остаётся прежним, так что пришедший за это время Connect выход отменит.
+                    why = $"последняя активация {sinceActivationMs} мс назад";
+                    recheckMs = (int)(ActivationQuietMs - sinceActivationMs) + 100;
+                    try
+                    {
+                        _exitTimer.Change(recheckMs, System.Threading.Timeout.Infinite);
+                        _exitPending = true;
+                    }
+                    catch { recheckMs = 0; }
+                }
+                else
+                {
+                    _exitStarted = true;
+                }
+            }
+
+            if (why != null)
+            {
+                FileLog.Important($"[BG TASK] выход отложен: {why} ({reason})."
+                                  + (recheckMs > 0 ? $" Проверю снова через {recheckMs} мс." : ""));
+                return;
+            }
+
+            try { FileLog.Important($"[BG TASK] TearDown: отпускаю задачу и выхожу ({reason})."); } catch { }
+
+            CompleteAllDeferrals();
+
+            try { Windows.ApplicationModel.Core.CoreApplication.Exit(); }
+            catch (Exception ex)
+            {
+                try { FileLog.Important($"[BG TASK] CoreApplication.Exit не удался: {ex.Message}"); } catch { }
+            }
+        }
+
+        // ===================== сборщик простоя =====================
+        //
+        // Подстраховка правила выхода: если процесс остался без туннеля, а выход так никто
+        // и не попросил (или запрос отложили, а нового повода не нашлось), раз в секунду
+        // смотрим на состояние и после трёх пустых тиков подряд просим выход сами.
+        //
+        // Только после хотя бы одного завершённого Connect: до него процесс только что
+        // поднят системой ради подключения, которое вот-вот придёт, и «простой» в это
+        // время — не повод выходить.
+
+        private const int ReaperPeriodMs = 1000;
+        private const int ReaperIdleTicks = 3;
+
+        private static System.Threading.Timer _reaper;
+        private static int _idleTicks;
+
+        private static void StartReaper()
+        {
+            lock (_gate)
+            {
+                if (_reaper != null) return;
+                try { _reaper = new System.Threading.Timer(_ => ReaperTick(), null, ReaperPeriodMs, ReaperPeriodMs); }
+                catch (Exception ex) { FileLog.Important($"[BG TASK] Не удалось завести сборщик простоя: {ex.Message}"); }
+            }
+        }
+
+        private static void ReaperTick()
+        {
+            if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectsFinished) == 0) return;
+
+            lock (_gate)
+            {
+                bool idle = !_exitStarted && !_exitPending
+                            && System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectInFlight) == 0
+                            && !_plugin.IsConnected;
+                if (!idle) { _idleTicks = 0; return; }
+                if (++_idleTicks < ReaperIdleTicks) return;
+                _idleTicks = 0;
+            }
+
+            RequestExit("простой");
         }
 
         // ===================== plugin.alive: процесс туннеля жив =====================
