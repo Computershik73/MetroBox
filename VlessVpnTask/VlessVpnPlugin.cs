@@ -235,6 +235,10 @@ namespace VlessVpnTask
         private int _sid;
         private string _origin = "";
         private string _sessionHost = "";
+
+        // Адрес из кэша прежней версии, которым пришлось воспользоваться в этом Connect.
+        // В новый кэш он попадает, только когда туннель с ним действительно поднялся.
+        private string _legacyIpHost, _legacyIp;
         private string _sessionName = "";
 
         public void Connect(VpnChannel channel)
@@ -791,6 +795,14 @@ namespace VlessVpnTask
 
                 if (!cancelled)
                 {
+                    // Адрес из прежней версии довёл туннель до конца — теперь он проверен.
+                    if (_legacyIp != null && string.Equals(ServerIp, _legacyIp, StringComparison.Ordinal))
+                    {
+                        TunnelContract.CacheServerIp(_legacyIpHost, _legacyIp);
+                        FileLog.Important($"[DNS] адрес из прежней версии подтвердился — сохранил для {_legacyIpHost}: {_legacyIp}");
+                    }
+                    _legacyIpHost = null; _legacyIp = null;
+
                     SetTunnelUp(true);
                     if (withWatchdog) StartWatchdog();
                     PublishTile();
@@ -1509,7 +1521,8 @@ namespace VlessVpnTask
             if (string.IsNullOrEmpty(host))
                 throw new Exception("Не задан адрес сервера.");
 
-            string cached = ReadCachedServerIpWithLegacy(host);
+            _legacyIpHost = null; _legacyIp = null;
+            string cached = TunnelContract.ReadCachedServerIp(host);
             if (IsTunnelFakeIp(cached)) cached = null;
 
             if (restartOverLiveTun && !string.IsNullOrEmpty(cached))
@@ -1535,19 +1548,27 @@ namespace VlessVpnTask
                 return cached;
             }
 
+            string legacy = ReadLegacyServerIpCandidate(host);
+            if (legacy != null)
+            {
+                _legacyIpHost = host; _legacyIp = legacy;
+                FileLog.Important($"{tag} DNS не ответил, в новом кэше адреса {host} нет — пробую адрес из прежней версии ({legacy}); сохраню, если туннель с ним поднимется.");
+                return legacy;
+            }
+
             throw new Exception($"DNS не разрешил {host}, сохранённого адреса нет");
         }
 
-        // Сохранённый адрес этого хоста. После обновления с версии до 1.4.0.5 кэш по именам
-        // пуст, хотя прежний общий ключ мог хранить адрес именно этого хоста, — и первое
-        // подключение в сети без DNS не состоялось бы там, где прежняя версия подключалась.
-        // Поэтому, если своего адреса нет, берём прежний — только разрешённый для того же
-        // имени и только настоящий IPv4 не из адресов туннеля, — и кладём его в кэш по имени.
-        private static string ReadCachedServerIpWithLegacy(string host)
+        // Адрес этого хоста из кэша прежней версии — последний шанс, когда DNS не ответил, а
+        // в новом кэше по именам пусто (так бывает сразу после обновления с версии до 1.4.0.5).
+        //
+        // Верить ему до конца нельзя. Прежний ключ v_LastServerIpFor записывал только путь
+        // VLESS, а путь AmneziaWG писал v_LastServerIp и имя не обновлял — пара «имя → адрес»
+        // могла разойтись. Поэтому адрес не считается «сохранённым» (DNS успевает три
+        // попытки, а не одну) и в новый кэш попадает только после того, как туннель с ним
+        // действительно поднялся (см. MarkUp). Неверный адрес так и не прилипает.
+        private static string ReadLegacyServerIpCandidate(string host)
         {
-            string cached = TunnelContract.ReadCachedServerIp(host);
-            if (!string.IsNullOrEmpty(cached)) return cached;
-
             string legacy = TunnelContract.ReadLegacyServerIp(host);
             if (!IsUsableServerIp(legacy)) return null;
 
@@ -1557,8 +1578,6 @@ namespace VlessVpnTask
                 FileLog.Important($"[DNS] сохранённый адрес прежней версии ({legacy}) известен как адрес другого сервера — для {host} не беру");
                 return null;
             }
-            TunnelContract.CacheServerIp(host, legacy);
-            FileLog.Important($"[DNS] перенёс сохранённый адрес {host} из прежней версии ({legacy})");
             return legacy;
         }
 
@@ -1974,7 +1993,7 @@ namespace VlessVpnTask
                 {
                     // Только адрес ЭТОГО хоста: чужой из общего кэша увёл бы туннель к
                     // другому серверу.
-                    string cachedIp = ReadCachedServerIpWithLegacy(serverHost);
+                    string cachedIp = TunnelContract.ReadCachedServerIp(serverHost);
                     if (!string.IsNullOrEmpty(cachedIp) && !IsTunnelFakeIp(cachedIp))
                     {
                         ServerIp = cachedIp;
