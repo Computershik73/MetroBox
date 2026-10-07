@@ -487,7 +487,7 @@ namespace VlessVpnTask
                                 (_config.Type ?? "").ToLowerInvariant() == "wireguard");
                 if (wantAwg)
                 {
-                    ConnectAmneziaWg(awgText, ct);
+                    ConnectAmneziaWg(awgText, restartOverLiveTun, ct);
                     return;
                 }
 
@@ -505,56 +505,9 @@ namespace VlessVpnTask
                 // код пойдёт подключаться ПО ИМЕНИ — но разрешать его будет уже некому, кроме
                 // нашего же FakeDns внутри туннеля, который вернёт фиктивный 11.17.x.x, и
                 // туннель начнёт ломиться сам в себя (в логе: таймауты подключения к туннелю
-                // вперемешку с DNS-запросами имени сервера).
-                // При переподключении поверх поднятого TUN обычный DNS уходит в туннель,
-                // который мы только что погасили: три попытки просто съедали восемь секунд,
-                // и всё это время связи не было. Адрес сервера от сети не зависит, поэтому
-                // берём последний известный и идём дальше.
-                string knownIp = null, knownFor = null;
-                try
-                {
-                    knownIp = localSettings.Values[LastServerIpKey] as string;
-                    knownFor = localSettings.Values[LastServerHostKey] as string;
-                }
-                catch { }
-
-                if (restartOverLiveTun && !string.IsNullOrEmpty(knownIp) && !IsTunnelFakeIp(knownIp) &&
-                    string.Equals(knownFor, _config.Address, StringComparison.OrdinalIgnoreCase))
-                {
-                    ServerIp = knownIp;
-                    FileLog.Important($"[VPN PLUGIN] Переподключение поверх живого TUN — беру известный IP сервера: {ServerIp} (DNS сейчас всё равно уходит в туннель).");
-                }
-                else
-                {
-                    ServerIp = ResolveServerIpAsync(_config.Address, 3, 2000).GetAwaiter().GetResult();
-                    if (!string.IsNullOrEmpty(ServerIp))
-                    {
-                        FileLog.Important($"[VPN PLUGIN] Успешно разрешен IP: {ServerIp}");
-                        try
-                        {
-                            localSettings.Values[LastServerIpKey] = ServerIp;
-                            localSettings.Values[LastServerHostKey] = _config.Address;
-                        }
-                        catch { }
-                    }
-                    else
-                    {
-                        // Подстраховка: берём последний удачно разрешённый адрес. IP сервера от
-                        // нашей сети не зависит, поэтому кэш почти всегда актуален и вытаскивает
-                        // подключение там, где DNS ещё не проснулся.
-                        string cachedIp = null;
-                        try { cachedIp = localSettings.Values[LastServerIpKey] as string; } catch { }
-                        if (!string.IsNullOrEmpty(cachedIp) && !IsTunnelFakeIp(cachedIp))
-                        {
-                            ServerIp = cachedIp;
-                            FileLog.Important($"[VPN PLUGIN] DNS не ответил — беру последний известный IP сервера: {ServerIp}");
-                        }
-                        else
-                        {
-                            FileLog.Important("[VPN PLUGIN] ВНИМАНИЕ: IP сервера не разрешён и кэша нет — подключение может не подняться.");
-                        }
-                    }
-                }
+                // вперемешку с DNS-запросами имени сервера). Поэтому без адреса дальше не
+                // идём вовсе. Правила выбора адреса — в ResolveServerForConnect.
+                ServerIp = ResolveServerForConnect(_config.Address, restartOverLiveTun, ct, "[VPN PLUGIN]");
                 ThrowIfConnectCancelled(ct);
 
                 // === РАБОЧИЙ КОМПЛЕКТ TUN-ИНТЕРФЕЙСА ===
@@ -879,7 +832,7 @@ namespace VlessVpnTask
         // Подъём AmneziaWG. Отличия от VLESS-пути: адрес TUN и DNS берутся из .conf,
         // FakeDns не нужен (DNS-пакеты идут в туннель как обычный IP-трафик), а хендшейк
         // делается ДО StartWithMainTransport — чтобы не поднимать TUN, если сервер недоступен.
-        private void ConnectAmneziaWg(string confText, System.Threading.CancellationToken ct)
+        private void ConnectAmneziaWg(string confText, bool restartOverLiveTun, System.Threading.CancellationToken ct)
         {
             string reason;
             _awgConfig = AwgConfig.Parse(confText, out reason);
@@ -895,20 +848,10 @@ namespace VlessVpnTask
                               $"H1={_awgConfig.HeaderMin[0]}..{_awgConfig.HeaderMax[0]}, " +
                               $"H4={_awgConfig.HeaderMin[3]}..{_awgConfig.HeaderMax[3]}");
 
-            var settings = ApplicationData.Current.LocalSettings.Values;
-            ServerIp = ResolveServerIpAsync(_awgConfig.EndpointHost, 3, 2000).GetAwaiter().GetResult();
-            if (!string.IsNullOrEmpty(ServerIp))
-            {
-                try { settings[LastServerIpKey] = ServerIp; } catch { }
-            }
-            else
-            {
-                string cached = null;
-                try { cached = settings[LastServerIpKey] as string; } catch { }
-                if (!string.IsNullOrEmpty(cached) && !IsTunnelFakeIp(cached)) ServerIp = cached;
-            }
-            if (string.IsNullOrEmpty(ServerIp))
-                throw new Exception("Не удалось разрешить адрес endpoint для AmneziaWG.");
+            // Те же правила, что и у VLESS. Раньше здесь адрес писался в общий кэш без имени
+            // и брался оттуда же — после переключения с VLESS-сервера на AmneziaWG туннель
+            // мог пойти на адрес прежнего сервера.
+            ServerIp = ResolveServerForConnect(_awgConfig.EndpointHost, restartOverLiveTun, ct, "[AWG]");
             FileLog.Important($"[AWG] IP сервера: {ServerIp}");
             ThrowIfConnectCancelled(ct);
 
@@ -1033,12 +976,6 @@ namespace VlessVpnTask
             try { ApplicationData.Current.LocalSettings.Values[TunnelUpKey] = up; } catch { }
         }
 
-        private const string LastServerIpKey = "v_LastServerIp";
-
-        // Имя, которому принадлежит запомненный адрес: сервер могли сменить, и тогда
-        // кэш чужой.
-        private const string LastServerHostKey = "v_LastServerIpFor";
-
         // 11.16.x.x — адрес самого TUN, 11.17.x.x — пул FakeDns. Если DNS вернул такое,
         // значит запрос ушёл в наш собственный туннель: брать этот адрес нельзя.
         private static bool IsTunnelFakeIp(string ip)
@@ -1046,16 +983,83 @@ namespace VlessVpnTask
             return !string.IsNullOrEmpty(ip) && (ip.StartsWith("11.16.") || ip.StartsWith("11.17."));
         }
 
-        private static async Task<string> ResolveServerIpAsync(string host, int attempts, int perTryMs)
+        // Адрес сервера для Connect. Кэш адресов теперь хранится при имени хоста
+        // (TunnelContract.CacheServerIp). Прежний v_LastServerIp был один на всех, и запасной
+        // путь брал его, не глядя, чей он: 7 октября туннель к cz.2xvpn.icu пошёл на
+        // 153.52.69.135, хотя ни в одном журнале этот адрес для cz не разрешался. Правила:
+        //  - переподключение поверх живого TUN: обычный DNS сейчас уходит в наш же туннель,
+        //    поэтому сразу берём сохранённый адрес ЭТОГО хоста, если он есть;
+        //  - адрес этого хоста сохранён: одна попытка DNS (адрес мог смениться), потом он;
+        //  - не сохранён: до трёх попыток, а потом честный отказ. Чужой адрес не берём
+        //    никогда: туннель к чужому серверу хуже понятной ошибки.
+        private string ResolveServerForConnect(string host, bool restartOverLiveTun,
+                                               System.Threading.CancellationToken ct, string tag)
+        {
+            if (string.IsNullOrEmpty(host))
+                throw new Exception("Не задан адрес сервера.");
+
+            string cached = TunnelContract.ReadCachedServerIp(host);
+            if (IsTunnelFakeIp(cached)) cached = null;
+
+            if (restartOverLiveTun && !string.IsNullOrEmpty(cached))
+            {
+                FileLog.Important($"{tag} Переподключение поверх живого TUN — беру сохранённый IP {host}: {cached} (DNS сейчас всё равно уходит в туннель).");
+                return cached;
+            }
+
+            int attempts = string.IsNullOrEmpty(cached) ? 3 : 1;
+            string ip = ResolveServerIpAsync(host, attempts, 2000, ct).GetAwaiter().GetResult();
+            if (!string.IsNullOrEmpty(ip))
+            {
+                FileLog.Important($"{tag} DNS: {host} → {ip}");
+                TunnelContract.CacheServerIp(host, ip);
+                return ip;
+            }
+
+            ThrowIfConnectCancelled(ct);
+
+            if (!string.IsNullOrEmpty(cached))
+            {
+                FileLog.Important($"{tag} DNS не ответил — беру сохранённый IP {host}: {cached}");
+                return cached;
+            }
+
+            throw new Exception($"DNS не разрешил {host}, сохранённого адреса нет");
+        }
+
+        // Запрос DNS, брошенный по таймауту, всё равно когда-нибудь завершается — обычно
+        // ошибкой «No such host is known». Её никто не читал, и она всплывала как
+        // непрочитанная: в журнале туннеля и даже в applog (обработчик приложения работает
+        // и в этом процессе). Читаем её сами.
+        private static void ObserveAbandoned(Task t)
+        {
+            if (t == null) return;
+            try { t.ContinueWith(x => { var ignored = x.Exception; }, TaskContinuationOptions.OnlyOnFaulted); }
+            catch { }
+        }
+
+        private static async Task<string> ResolveServerIpAsync(string host, int attempts, int perTryMs,
+                                                               System.Threading.CancellationToken ct)
         {
             if (string.IsNullOrEmpty(host)) return null;
 
             for (int i = 1; i <= attempts; i++)
             {
+                if (ct.IsCancellationRequested) return null;
                 try
                 {
                     var t = System.Net.Dns.GetHostAddressesAsync(host);
-                    if (await Task.WhenAny(t, Task.Delay(perTryMs)) == t)
+                    if (await Task.WhenAny(t, Task.Delay(perTryMs, ct)) != t)
+                    {
+                        ObserveAbandoned(t);
+                        if (ct.IsCancellationRequested)
+                        {
+                            FileLog.Important($"[VPN PLUGIN] Резолв '{host}': прерван — подключение отменено.");
+                            return null;
+                        }
+                        FileLog.Important($"[VPN PLUGIN] Резолв '{host}': таймаут попытки {i}/{attempts}.");
+                    }
+                    else
                     {
                         foreach (var ip in await t)
                         {
@@ -1069,17 +1073,17 @@ namespace VlessVpnTask
                             return s;
                         }
                     }
-                    else
-                    {
-                        FileLog.Important($"[VPN PLUGIN] Резолв '{host}': таймаут попытки {i}/{attempts}.");
-                    }
                 }
                 catch (Exception ex)
                 {
                     FileLog.Important($"[VPN PLUGIN] Резолв '{host}', попытка {i}/{attempts}: {ex.Message}");
                 }
 
-                if (i < attempts) await Task.Delay(500);
+                if (i < attempts)
+                {
+                    try { await Task.Delay(500, ct); }
+                    catch (OperationCanceledException) { return null; }
+                }
             }
             return null;
         }
@@ -1391,25 +1395,28 @@ namespace VlessVpnTask
             // IP сервера от нашей сети не зависит, поэтому НЕ перерезолвим его без нужды:
             // после подъёма TUN обычный DNS ушёл бы в туннель, который в этот момент как раз
             // и сломан. Резолвим только если адреса у нас так и нет.
-            if (string.IsNullOrEmpty(ServerIp) && _config != null && !string.IsNullOrEmpty(_config.Address))
+            // Сервер этого сеанса: у VLESS — адрес из настроек, у AmneziaWG — endpoint.
+            string serverHost = !string.IsNullOrEmpty(_sessionHost) ? _sessionHost : _config?.Address;
+            if (string.IsNullOrEmpty(ServerIp) && !string.IsNullOrEmpty(serverHost))
             {
                 // Тот же резолвер с отбраковкой фиктивных адресов: TUN уже поднят, поэтому
                 // обычный DNS-запрос уйдёт в туннель и вернёт 11.17.x.x от нашего FakeDns.
-                string ip = await ResolveServerIpAsync(_config.Address, 2, 2000);
+                string ip = await ResolveServerIpAsync(serverHost, 2, 2000, System.Threading.CancellationToken.None);
                 if (!string.IsNullOrEmpty(ip))
                 {
                     ServerIp = ip;
-                    FileLog.Important($"[NET] IP сервера разрешён после смены сети: {ServerIp}");
-                    try { ApplicationData.Current.LocalSettings.Values[LastServerIpKey] = ServerIp; } catch { }
+                    FileLog.Important($"[NET] IP сервера разрешён после смены сети: {serverHost} → {ServerIp}");
+                    TunnelContract.CacheServerIp(serverHost, ServerIp);
                 }
                 else
                 {
-                    string cachedIp = null;
-                    try { cachedIp = ApplicationData.Current.LocalSettings.Values[LastServerIpKey] as string; } catch { }
+                    // Только адрес ЭТОГО хоста: чужой из общего кэша увёл бы туннель к
+                    // другому серверу.
+                    string cachedIp = TunnelContract.ReadCachedServerIp(serverHost);
                     if (!string.IsNullOrEmpty(cachedIp) && !IsTunnelFakeIp(cachedIp))
                     {
                         ServerIp = cachedIp;
-                        FileLog.Important($"[NET] Беру последний известный IP сервера: {ServerIp}");
+                        FileLog.Important($"[NET] Беру сохранённый IP {serverHost}: {ServerIp}");
                     }
                 }
             }
