@@ -1082,9 +1082,16 @@ namespace VlessApp
                     }
                 }
 
-                // Пишем ровно тот профиль, что проверили в начале, — и только если он
+                // Пишем ровно тот сервер, что проверили в начале, — и только если он
                 // по-прежнему выбран, есть в списке и годится для подключения.
-                string invalid = WhyProfileNoLongerValid(profile);
+                //
+                // Обновление подписки пересоздаёт её строки целиком: объект, который был
+                // выбран, из списка уходит, хотя сам сервер на месте. Это случается почти при
+                // каждом запуске — подписку старше часа приложение обновляет само. Сравнение
+                // по ссылке отказывало тогда в любом подключении; ищем сервер по содержимому
+                // и пишем его свежую копию — в ней могли обновиться ключи.
+                VlessProfile current = CurrentCopyOf(profile);
+                string invalid = WhyProfileNoLongerValid(profile, current);
                 if (invalid != null)
                 {
                     AppLog.W("  ОТКАЗ после ожидания: " + invalid);
@@ -1098,6 +1105,18 @@ namespace VlessApp
                     SetDialogCloseButton(goneDialog, "ОК");
                     await ShowFlowDialogAsync(goneDialog, "профиль изменился во время ожидания");
                     return;
+                }
+
+                if (!ReferenceEquals(current, profile))
+                {
+                    AppLog.W("  выбранный сервер пересоздан обновлением подписки — беру его свежую копию");
+                    if (_selectedProfile != null && SameServer(_selectedProfile, current))
+                    {
+                        _selectedProfile.IsSelected = false;
+                        _selectedProfile = current;
+                        current.IsSelected = true;
+                    }
+                    profile = current;
                 }
 
                 _vpnManager.WriteSettings(profile);
@@ -1174,18 +1193,40 @@ namespace VlessApp
 
         // Почему профиль, проверенный в начале потока, больше нельзя набирать. Фраза
         // продолжает «пока шло ожидание, …». null — всё в порядке.
-        private string WhyProfileNoLongerValid(VlessProfile profile)
+        // current — копия того же сервера, которая сейчас лежит в списке (см. CurrentCopyOf).
+        private string WhyProfileNoLongerValid(VlessProfile profile, VlessProfile current)
         {
-            if (!ReferenceEquals(_selectedProfile, profile))
-                return _selectedProfile == null
-                    ? $"сервер «{profile.Name}» перестал быть выбранным"
-                    : $"выбран другой сервер — «{_selectedProfile.Name}»";
-            if (!_allProfiles.Contains(profile))
+            if (_selectedProfile == null)
+                return $"сервер «{profile.Name}» перестал быть выбранным";
+            if (!SameServer(_selectedProfile, profile))
+                return $"выбран другой сервер — «{_selectedProfile.Name}»";
+            if (current == null)
                 return $"сервер «{profile.Name}» пропал из списка";
-            if (string.IsNullOrEmpty(profile.Address))
-                return $"у сервера «{profile.Name}» не стало адреса";
-            string why = WhyCannotConnect(profile);
-            return why != null ? $"сервер «{profile.Name}» стал непригоден: {why}" : null;
+            if (string.IsNullOrEmpty(current.Address))
+                return $"у сервера «{current.Name}» не стало адреса";
+            string why = WhyCannotConnect(current);
+            return why != null ? $"сервер «{current.Name}» стал непригоден: {why}" : null;
+        }
+
+        // Тот же ли это сервер. Объекты сравнивать нельзя: подписка при обновлении
+        // пересоздаёт свои строки. Адрес, порт и ключ доступа (UUID у VLESS, пароль у
+        // Shadowsocks) однозначно задают, куда пойдёт подключение.
+        private static bool SameServer(VlessProfile a, VlessProfile b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null) return false;
+            return string.Equals(a.Address ?? "", b.Address ?? "", StringComparison.OrdinalIgnoreCase)
+                && a.Port == b.Port
+                && string.Equals(a.Uuid ?? "", b.Uuid ?? "", StringComparison.Ordinal)
+                && string.Equals(a.Password ?? "", b.Password ?? "", StringComparison.Ordinal);
+        }
+
+        // Копия сервера, которая сейчас в списке, или null, если его там больше нет.
+        private VlessProfile CurrentCopyOf(VlessProfile p)
+        {
+            if (p == null) return null;
+            if (_allProfiles.Contains(p)) return p;
+            return _allProfiles.FirstOrDefault(x => SameServer(x, p));
         }
 
         // То, с чем подключение не состоится вовсе, — те же проверки, что в начале потока.
