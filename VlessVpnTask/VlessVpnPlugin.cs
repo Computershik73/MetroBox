@@ -1509,7 +1509,7 @@ namespace VlessVpnTask
             if (string.IsNullOrEmpty(host))
                 throw new Exception("Не задан адрес сервера.");
 
-            string cached = TunnelContract.ReadCachedServerIp(host);
+            string cached = ReadCachedServerIpWithLegacy(host);
             if (IsTunnelFakeIp(cached)) cached = null;
 
             if (restartOverLiveTun && !string.IsNullOrEmpty(cached))
@@ -1536,6 +1536,41 @@ namespace VlessVpnTask
             }
 
             throw new Exception($"DNS не разрешил {host}, сохранённого адреса нет");
+        }
+
+        // Сохранённый адрес этого хоста. После обновления с версии до 1.4.0.5 кэш по именам
+        // пуст, хотя прежний общий ключ мог хранить адрес именно этого хоста, — и первое
+        // подключение в сети без DNS не состоялось бы там, где прежняя версия подключалась.
+        // Поэтому, если своего адреса нет, берём прежний — только разрешённый для того же
+        // имени и только настоящий IPv4 не из адресов туннеля, — и кладём его в кэш по имени.
+        private static string ReadCachedServerIpWithLegacy(string host)
+        {
+            string cached = TunnelContract.ReadCachedServerIp(host);
+            if (!string.IsNullOrEmpty(cached)) return cached;
+
+            string legacy = TunnelContract.ReadLegacyServerIp(host);
+            if (!IsUsableServerIp(legacy)) return null;
+
+            legacy = legacy.Trim();
+            if (TunnelContract.IsServerIpCachedForOtherHost(host, legacy))
+            {
+                FileLog.Important($"[DNS] сохранённый адрес прежней версии ({legacy}) известен как адрес другого сервера — для {host} не беру");
+                return null;
+            }
+            TunnelContract.CacheServerIp(host, legacy);
+            FileLog.Important($"[DNS] перенёс сохранённый адрес {host} из прежней версии ({legacy})");
+            return legacy;
+        }
+
+        private static bool IsUsableServerIp(string ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip) || IsTunnelFakeIp(ip.Trim())) return false;
+            System.Net.IPAddress addr;
+            if (!System.Net.IPAddress.TryParse(ip.Trim(), out addr)) return false;
+            if (addr.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) return false;
+            return !System.Net.IPAddress.IsLoopback(addr) &&
+                   !addr.Equals(System.Net.IPAddress.Any) &&
+                   !addr.Equals(System.Net.IPAddress.Broadcast);
         }
 
         // Запрос DNS, брошенный по таймауту, всё равно когда-нибудь завершается — обычно
@@ -1939,7 +1974,7 @@ namespace VlessVpnTask
                 {
                     // Только адрес ЭТОГО хоста: чужой из общего кэша увёл бы туннель к
                     // другому серверу.
-                    string cachedIp = TunnelContract.ReadCachedServerIp(serverHost);
+                    string cachedIp = ReadCachedServerIpWithLegacy(serverHost);
                     if (!string.IsNullOrEmpty(cachedIp) && !IsTunnelFakeIp(cachedIp))
                     {
                         ServerIp = cachedIp;

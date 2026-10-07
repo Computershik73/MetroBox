@@ -66,6 +66,10 @@ namespace VlessVpnTask
         private const string LockPidKey = "s_LockPid";
         private const string IpCacheKey = "v_IpCache";
 
+        // Кэш адреса до 1.4.0.5: один адрес на всех и имя, для которого он разрешён.
+        private const string LegacyServerIpKey = "v_LastServerIp";
+        private const string LegacyServerHostKey = "v_LastServerIpFor";
+
         // Набор из приложения считается своим, если плагин дошёл до Connect не позже
         // этого срока: дальше пользователь мог уже уйти, а система — набрать сама.
         private static readonly TimeSpan DialFreshness = TimeSpan.FromSeconds(120);
@@ -290,6 +294,45 @@ namespace VlessVpnTask
                 return c[host.Trim().ToLowerInvariant()] as string;
             }
             catch { return null; }
+        }
+
+        // Адрес из кэша прежних версий — только если он был разрешён для этого же имени.
+        // Общий v_LastServerIp без имени брать нельзя: 7 октября туннель к cz пошёл на адрес
+        // другого сервера. Годится ли сам адрес, решает вызывающий.
+        internal static string ReadLegacyServerIp(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return null;
+            try
+            {
+                string forHost = Settings[LegacyServerHostKey] as string;
+                if (string.IsNullOrEmpty(forHost) ||
+                    !string.Equals(forHost.Trim(), host.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return null;
+                return Settings[LegacyServerIpKey] as string;
+            }
+            catch { return null; }
+        }
+
+        // Известен ли этот адрес как адрес ДРУГОГО хоста. Прежняя версия писала общий адрес
+        // и при подключении AmneziaWG, не обновляя имени при нём, так что совпавшее имя ещё
+        // не гарантирует, что адрес его. Если адрес уже лежит в кэше под другим именем,
+        // переносить его нельзя.
+        internal static bool IsServerIpCachedForOtherHost(string host, string ip)
+        {
+            if (string.IsNullOrEmpty(host) || string.IsNullOrEmpty(ip)) return false;
+            try
+            {
+                var c = Settings[IpCacheKey] as ApplicationDataCompositeValue;
+                if (c == null) return false;
+                string self = host.Trim().ToLowerInvariant();
+                foreach (var kv in c)
+                {
+                    if (string.Equals(kv.Key, self, StringComparison.Ordinal)) continue;
+                    if (string.Equals((kv.Value as string ?? "").Trim(), ip.Trim(), StringComparison.Ordinal)) return true;
+                }
+                return false;
+            }
+            catch { return false; }
         }
 
         // ===================== прочее =====================
