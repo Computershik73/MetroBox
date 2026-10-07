@@ -945,27 +945,83 @@ namespace VlessVpnTask
         private int _endingSession;                        // 0/1: идёт EndSessionFromPlugin
         private volatile TaskCompletionSource<bool> _endSignal;   // взводит Disconnect
 
+        // Последняя просьба завершить сеанс: номер подключения, к которому она относится, и
+        // повод. Пишется ДО попытки занять завершение, поэтому не теряется, даже если
+        // завершение уже идёт. Раньше повторная просьба на это время просто отбрасывалась:
+        // если пока плагин ждал ответа службы VPN, система успевала переподключить туннель,
+        // идущее завершение видело новый номер, решало «это чужой сеанс» и уходило, а
+        // просьба нового сеанса уже была выброшена — туннель оставался без приложения и
+        // без наблюдения, а неудавшийся повторный Connect оставлял канал незакрытым.
+        private int _endWantedGen;
+        private volatile string _endWantedReason = "";
+        private volatile bool _endWantedForApp;   // повод — закрытие приложения
+
         // Плагин ждёт, пока система отключит профиль. Выходить процессу в это время рано:
         // отключение профиля оборвалось бы на середине.
         internal bool EndingSession => System.Threading.Volatile.Read(ref _endingSession) == 1;
 
-        internal void EndSessionFromPlugin(string reason)
+        // appClosed — повод в том, что приложения больше нет. Такую просьбу для следующего
+        // сеанса доводим, только если приложение так и не вернулось.
+        internal void EndSessionFromPlugin(string reason, bool appClosed = false)
         {
+            int gen = System.Threading.Volatile.Read(ref ConnectGeneration);
+            _endWantedReason = reason ?? "";
+            _endWantedForApp = appClosed;
+            RaiseEndWantedGen(gen);
+
             if (System.Threading.Interlocked.Exchange(ref _endingSession, 1) == 1)
             {
-                FileLog.Important($"[END] Сеанс уже завершается — повторный запрос ({reason}) пропускаю.");
+                FileLog.Important($"[END] Сеанс уже завершается — повторный запрос ({reason}, подключение #{gen}) запомнил: доведу его, когда кончится текущий.");
                 return;
             }
 
-            var signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _endSignal = signal;
-            int gen = System.Threading.Volatile.Read(ref ConnectGeneration);
-            FileLog.Important($"[END] Завершаю сеанс ({reason}): прошу систему отключить профиль.");
+            Task.Run(() => EndSessionRunAsync(gen));
+        }
 
-            Task.Run(async () =>
+        // Номер подключения в просьбе только растёт: более ранняя просьба не должна затирать
+        // более позднюю, если потоки записали их в обратном порядке.
+        private void RaiseEndWantedGen(int gen)
+        {
+            while (true)
             {
-                try
+                int seen = System.Threading.Volatile.Read(ref _endWantedGen);
+                if (seen >= gen) return;
+                if (System.Threading.Interlocked.CompareExchange(ref _endWantedGen, gen, seen) == seen) return;
+            }
+        }
+
+        // Довести просьбу о новом сеансе можно, если её повод в силе: просьба «приложение
+        // закрыто» теряет силу, когда приложение снова открыто.
+        private bool EndReasonStillHolds()
+        {
+            return !_endWantedForApp ||
+                   TunnelContract.ProbeLock(TunnelContract.AppLockName) != LockState.Held;
+        }
+
+        // Само завершение. Круг: попросить систему отключить профиль, ждать её Disconnect до
+        // 6 с, не дождались — остановить канал самим. Если пока ждали, система пришла с новым
+        // подключением, его канал не наш, и трогать его можно, только если и его просили
+        // завершить — тогда идёт следующий круг уже для него.
+        private async Task EndSessionRunAsync(int firstGen)
+        {
+            int handledGen = firstGen;
+            TaskCompletionSource<bool> signal = null;
+            try
+            {
+                for (int round = 1; ; round++)
                 {
+                    // Первый круг — для того подключения, о котором просили; следующие — для
+                    // того, что идёт сейчас (их просили завершить, иначе круга бы не было).
+                    int gen = round == 1 ? firstGen : System.Threading.Volatile.Read(ref ConnectGeneration);
+                    handledGen = gen;
+                    string reason = _endWantedReason;
+                    signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _endSignal = signal;
+
+                    FileLog.Important(round == 1
+                        ? $"[END] Завершаю сеанс ({reason}): прошу систему отключить профиль."
+                        : $"[END] Завершаю и новый сеанс ({reason}, подключение #{gen}, круг {round}): прошу систему отключить профиль.");
+
                     try { await DisconnectOwnProfilesAsync(); }
                     catch (Exception ex) { FileLog.Important($"[END] Отключение профилей не удалось: {ex.Message}"); }
 
@@ -973,41 +1029,79 @@ namespace VlessVpnTask
 
                     if (await Task.WhenAny(signal.Task, Task.Delay(EndFallbackMs)) == signal.Task)
                     {
+                        // Disconnect системы закрывает тот сеанс, что идёт сейчас, каким бы ни
+                        // был его номер.
+                        handledGen = System.Threading.Volatile.Read(ref ConnectGeneration);
                         FileLog.Important("[END] Система прислала Disconnect — сеанс завершён штатно.");
                         return;
                     }
 
-                    // Пока ждали, система могла прийти с новым подключением: его канал не наш,
-                    // останавливать его нельзя.
-                    if (System.Threading.Volatile.Read(ref ConnectGeneration) != gen)
+                    if (System.Threading.Volatile.Read(ref ConnectGeneration) == gen)
+                    {
+                        FileLog.Important($"[END] fallback: система не прислала Disconnect за {EndFallbackMs / 1000} с — останавливаю канал сам");
+                        // Отметку обновляем: на остановку канала система может ответить новым
+                        // набором, и защита от воскрешения должна считать время от этого момента,
+                        // а не от просьбы, сделанной до 14 с назад.
+                        TunnelContract.MarkEndRequested();
+                        try { Disconnect(_channel); }
+                        catch (Exception ex) { FileLog.Important($"[END] fallback: Disconnect не удался: {ex.Message}"); }
+                        return;
+                    }
+
+                    // Пока ждали, система пришла с новым подключением: его канал не наш.
+                    if (System.Threading.Volatile.Read(ref _endWantedGen) <= gen)
                     {
                         FileLog.Important("[END] Disconnect не пришёл, но началось новое подключение — канал не трогаю.");
                         return;
                     }
+                    if (!EndReasonStillHolds())
+                    {
+                        // Наблюдение за приложением вернёт finally.
+                        FileLog.Important("[END] Новый сеанс тоже просили завершить (приложение закрыто), но приложение снова открыто — сеанс не трогаю.");
+                        return;
+                    }
+                    FileLog.Important("[END] Пока ждали, началось новое подключение, и его тоже просили завершить — завершаю и его.");
+                }
+            }
+            catch (Exception ex)
+            {
+                FileLog.Important($"[END] Ошибка завершения сеанса: {ex.Message}");
+            }
+            finally
+            {
+                if (signal != null && ReferenceEquals(_endSignal, signal)) _endSignal = null;
+                System.Threading.Volatile.Write(ref _endingSession, 0);
 
-                    FileLog.Important($"[END] fallback: система не прислала Disconnect за {EndFallbackMs / 1000} с — останавливаю канал сам");
-                    // Отметку обновляем: на остановку канала система может ответить новым
-                    // набором, и защита от воскрешения должна считать время от этого момента,
-                    // а не от просьбы, сделанной до 14 с назад.
-                    TunnelContract.MarkEndRequested();
-                    try { Disconnect(_channel); }
-                    catch (Exception ex) { FileLog.Important($"[END] fallback: Disconnect не удался: {ex.Message}"); }
-                }
-                catch (Exception ex)
+                // Просьба могла прийти между последней проверкой и снятием флага: её автор
+                // увидел «уже завершается» и ушёл, рассчитывая на нас. Доводим её сами.
+                bool newerWanted = System.Threading.Volatile.Read(ref _endWantedGen) > handledGen;
+                if (newerWanted && EndReasonStillHolds())
                 {
-                    FileLog.Important($"[END] Ошибка завершения сеанса: {ex.Message}");
+                    FileLog.Important("[END] Пока шло завершение, сеанс просили завершить ещё раз — начинаю снова.");
+                    EndSessionFromPlugin(_endWantedReason, _endWantedForApp);
                 }
-                finally
+                else
                 {
-                    if (ReferenceEquals(_endSignal, signal)) _endSignal = null;
-                    System.Threading.Volatile.Write(ref _endingSession, 0);
+                    // Просьбу нового сеанса сняло возвращение приложения: тик, который её
+                    // подал, наблюдение остановил, и его надо вернуть.
+                    if (newerWanted) RearmAppWatchIfUp();
 
                     // Запрос выхода от Disconnect мог прийти, пока мы ждали ответа службы VPN,
                     // и тогда его отложили. Просим снова: правило выхода само откажется, если
                     // в процессе уже идёт новый сеанс.
                     VpnBackgroundTask.RequestExit("сеанс завершён плагином");
                 }
-            });
+            }
+        }
+
+        // Наблюдение за приложением остановил тик, который попросил завершить сеанс. Если
+        // просьба отменилась (приложение вернулось), а сеанс жив, наблюдение нужно снова —
+        // иначе следующее закрытие приложения никто бы не заметил.
+        private void RearmAppWatchIfUp()
+        {
+            if (_disconnected || !IsConnected) return;
+            FileLog.Important("[APP WATCH] Возобновляю наблюдение за приложением.");
+            StartAppWatch();
         }
 
         // Наши профили — те, что привязаны к этому пакету. На W10M профиль, созданный в
@@ -1555,7 +1649,7 @@ namespace VlessVpnTask
                 {
                     FileLog.Important("[APP WATCH] Приложение закрыто — прошу систему отключить профиль");
                     StopAppWatch();
-                    try { EndSessionFromPlugin("приложение закрыто"); }
+                    try { EndSessionFromPlugin("приложение закрыто", true); }
                     catch (Exception ex) { FileLog.Important($"[APP WATCH] Отключение не удалось: {ex.Message}"); }
                 }
             }
