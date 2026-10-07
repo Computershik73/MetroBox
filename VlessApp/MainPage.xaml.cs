@@ -156,6 +156,12 @@ namespace VlessApp
         // интерфейс и не закрывает приложение посреди потока.
         private bool _flowBusy = false;
 
+        // Последнее, что видели опрос или сверка при запуске о процессе туннеля. Строка
+        // состояния скрыта, поэтому, пока своего сеанса у приложения нет, о туннеле говорит
+        // только кнопка: раньше идущее подключение (набранное из настроек или системой)
+        // выглядело как «ПОДКЛЮЧИТЬ», и нажатие обрывало его на середине.
+        private VpnManagementConnectionStatus _tunnelStatus = VpnManagementConnectionStatus.Disconnected;
+
         private VlessProfile _selectedProfile = null;
         private IVpnProfile _cachedProfile = null;
 
@@ -267,6 +273,7 @@ namespace VlessApp
 
             if (lockState == VlessVpnTask.LockState.Free)
             {
+                _tunnelStatus = VpnManagementConnectionStatus.Disconnected;
                 if (connecting || up) MarkDeadSessionDown(state, seen);
                 else AppLog.W("[ТУННЕЛЬ] при запуске: процесса туннеля нет (" + seen + ")");
                 return;
@@ -288,8 +295,12 @@ namespace VlessApp
             {
                 // Подключение набрано из настроек или системой, либо процесс только запущен
                 // и сеанса ещё не записал. Опрос покажет, чем кончится.
+                // Кнопку не гасим: застрявшее подключение иначе нечем было бы отменить. Но
+                // «ПОДКЛЮЧИТЬ» на ней сейчас — неправда; finally в MainPage_Loaded по этому
+                // состоянию покажет «ПОДКЛЮЧЕНИЕ…», а нажатие спросит, прежде чем отменять.
                 AppLog.W("[ТУННЕЛЬ] при запуске: идёт подключение — не мешаю (" + seen + ")");
                 StatusText.Text = "Идёт подключение…";
+                _tunnelStatus = VpnManagementConnectionStatus.Connecting;
                 return;
             }
 
@@ -307,6 +318,10 @@ namespace VlessApp
             StatusText.Text = gone
                 ? "Прежний туннель завершён."
                 : "Прежний туннель не завершился. Подождите и попробуйте подключиться снова.";
+
+            // Не ушёл — кнопка скажет «ОТКЛЮЧЕНИЕ…», а следующее нажатие дождётся его и
+            // спросит, открывать ли настройки всё равно.
+            RefreshTunnelStatus();
         }
 
         // Процесса туннеля нет, а сеанс записан как живой: процесс умер, не дойдя до
@@ -533,6 +548,7 @@ namespace VlessApp
 
         private void ApplyVpnStatus(VpnManagementConnectionStatus status, string connName, string host)
         {
+            _tunnelStatus = status;
             RefreshTransportWarning(status == VpnManagementConnectionStatus.Connected);
 
             if (status == VpnManagementConnectionStatus.Connected)
@@ -566,10 +582,12 @@ namespace VlessApp
             else if (status == VpnManagementConnectionStatus.Connecting)
             {
                 StatusText.Text = "Подключение в системе...";
+                RestoreIdleConnectBtnText();
             }
             else if (status == VpnManagementConnectionStatus.Disconnecting)
             {
                 StatusText.Text = "Отключение в системе...";
+                RestoreIdleConnectBtnText();
             }
             else // Disconnected
             {
@@ -586,7 +604,22 @@ namespace VlessApp
                     AppLog.W("[ТУННЕЛЬ] туннель отключён — закрываю приложение");
                     HardResetMainPage();
                 }
+                else
+                {
+                    // Подключение не удалось или прежний процесс наконец ушёл: снимаем
+                    // «ПОДКЛЮЧЕНИЕ…» / «ОТКЛЮЧЕНИЕ…», иначе они остались бы навсегда.
+                    RestoreIdleConnectBtnText();
+                }
             }
+        }
+
+        // Надпись по состоянию туннеля, пока своего сеанса у приложения нет. Во время потока
+        // кнопки надпись принадлежит ему (ход ожидания), а при подключённом приложении —
+        // «ПОДКЛЮЧЕН» и проверке связи, поэтому их не трогаем.
+        private void RestoreIdleConnectBtnText()
+        {
+            if (_flowBusy || _isConnected) return;
+            RestoreConnectBtnText();
         }
 
         // Туннель может стоять поднятым, а сервер при этом отвергать каждое соединение:
@@ -690,16 +723,53 @@ namespace VlessApp
             catch (Exception ex)
             {
                 // Раньше такое исключение роняло приложение целиком (async void), и
-                // причина оставалась только в системном журнале.
+                // причина оставалась только в системном журнале. Строка состояния скрыта,
+                // поэтому сбой показываем диалогом: иначе кнопка просто возвращала прежнюю
+                // надпись, и было непонятно, сработало ли нажатие.
                 AppLog.W("  СБОЙ: " + ex);
                 StatusText.Text = "Ошибка: " + ex.Message;
+                await ShowFlowDialogAsync(new ContentDialog
+                {
+                    Title = "Не получилось",
+                    Content = "Действие прервалось с ошибкой:\n\n" + ex.Message +
+                              "\n\nПодробности записаны в журнал приложения.",
+                    PrimaryButtonText = "ОК"
+                }, "сбой потока кнопки");
             }
             finally
             {
+                // Пока шёл поток, опрос молчал, а картина могла смениться: прежний процесс
+                // ушёл, подключение в настройках началось или кончилось.
+                RefreshTunnelStatus();
                 RestoreConnectBtnText();
                 ConnectBtn.IsEnabled = true;
                 _flowBusy = false;
             }
+        }
+
+        // Диалог внутри потока кнопки. Второй диалог поверх уже открытого система не
+        // показывает, а бросает исключение — поток от этого падать не должен. Не показан —
+        // ответа нет (None), и это видно в журнале.
+        private static async Task<ContentDialogResult> ShowFlowDialogAsync(ContentDialog dialog, string what)
+        {
+            try
+            {
+                return await dialog.ShowAsync();
+            }
+            catch (Exception ex)
+            {
+                AppLog.W($"  диалог «{what}» не показан: {ex.Message}");
+                return ContentDialogResult.None;
+            }
+        }
+
+        // Свежий взгляд на процесс туннеля для надписи на кнопке. Замок не читается —
+        // оставляем прежнее: по нему ничего не решаем.
+        private void RefreshTunnelStatus()
+        {
+            var lockState = TunnelClient.ProbePlugin();
+            if (lockState == VlessVpnTask.LockState.Unknown) return;
+            _tunnelStatus = TunnelClient.StatusOf(lockState, VlessVpnTask.TunnelContract.ReadState());
         }
 
         // Ход долгого ожидания. Строка состояния в разметке скрыта (StatusText Collapsed —
@@ -711,9 +781,20 @@ namespace VlessApp
             ConnectBtnText.Text = onButton;
         }
 
+        // Надпись на кнопке вне потока. Подключено — «ПОДКЛЮЧЕН» (нажатие отключит), в том
+        // числе пока система сама переподключает живой туннель. Иначе — что сейчас делает
+        // процесс туннеля: подключается (набрано из настроек или системой) или доживает
+        // после конца сеанса. «ПОДКЛЮЧИТЬ» — только когда процесса туннеля нет.
         private void RestoreConnectBtnText()
         {
-            ConnectBtnText.Text = _isConnected ? "ПОДКЛЮЧЕН" : "ПОДКЛЮЧИТЬ";
+            if (_isConnected)
+                ConnectBtnText.Text = "ПОДКЛЮЧЕН";
+            else if (_tunnelStatus == VpnManagementConnectionStatus.Connecting)
+                ConnectBtnText.Text = "ПОДКЛЮЧЕНИЕ…";
+            else if (_tunnelStatus == VpnManagementConnectionStatus.Disconnecting)
+                ConnectBtnText.Text = "ОТКЛЮЧЕНИЕ…";
+            else
+                ConnectBtnText.Text = "ПОДКЛЮЧИТЬ";
         }
 
         private async Task ConnectOrDisconnectAsync()
@@ -757,6 +838,7 @@ namespace VlessApp
 
                 AppLog.W("  туннель не отпущен — приложение остаётся открытым");
                 StatusText.Text = "Система не отпускает туннель. Отключите VPN в настройках системы.";
+                await ShowNotReleasedDialogAsync();
             }
             else
             {
@@ -768,6 +850,12 @@ namespace VlessApp
 
                 AppLog.Section("ПОДКЛЮЧЕНИЕ: " + (_selectedProfile.Name ?? "?"));
                 AppLog.W("  " + VlessProfile.Describe(_selectedProfile));
+
+                // Процесс туннеля может быть уже занят сеансом, а надпись на кнопке — ещё не
+                // успеть это показать (первая секунда после возврата из настроек). Флаг
+                // отмены, который пишет DisconnectOwnProfilesAsync ниже, молча оборвал бы
+                // идущее подключение, и пользователю пришлось бы набирать его снова.
+                if (!await ConfirmConnectOverLiveTunnelAsync(_selectedProfile)) return;
 
                 string badSecurity = VlessProfile.WhySecurityWontWork(_selectedProfile);
                 if (badSecurity != null) AppLog.W("  ВНИМАНИЕ: " + badSecurity);
@@ -963,6 +1051,109 @@ namespace VlessApp
                 ? "  пользователь выбрал «Открыть настройки всё равно»"
                 : "  пользователь отменил подключение");
             return anyway;
+        }
+
+        // «Подключить», когда процесс туннеля уже занят сеансом:
+        //   туннель поднят                   → подхватываем его, ничего не набираем;
+        //   идёт подключение к этому серверу  → нажатие пропускаем: плагин сам ограничивает
+        //                                       подключение 25 секундами, ждать недолго;
+        //   идёт подключение к другому        → спрашиваем, отменить ли его ради выбранного;
+        //   сеанс кончился, процесс доживает  → как раньше: дождёмся его ухода и наберём.
+        // true — идти дальше: отменить текущее подключение и набрать выбранный сервер.
+        private async Task<bool> ConfirmConnectOverLiveTunnelAsync(VlessProfile profile)
+        {
+            var lockState = TunnelClient.ProbePlugin();
+            if (lockState != VlessVpnTask.LockState.Held) return true;
+
+            var state = VlessVpnTask.TunnelContract.ReadState();
+            string seen = TunnelClient.Describe(lockState, state);
+
+            if (TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp))
+            {
+                AppLog.W("  туннель уже поднят — подхватываю его, заново не набираю (" + seen + ")");
+                ApplyVpnStatus(VpnManagementConnectionStatus.Connected, TunnelDisplayName(state), state.Host);
+                return false;
+            }
+
+            if (!IsYoungConnecting(lockState, state)) return true;
+
+            if (IsSameServer(state, profile))
+            {
+                AppLog.W("  идёт подключение к этому же серверу — нажатие пропускаю (" + seen + ")");
+                StatusText.Text = "Идёт подключение…";
+                return false;
+            }
+
+            string current = !string.IsNullOrEmpty(state?.Name) ? state.Name
+                           : !string.IsNullOrEmpty(state?.Host) ? state.Host
+                           : "другому серверу";
+            AppLog.W("  идёт подключение к другому серверу — спрашиваю, отменить ли его (" + seen + ")");
+
+            // Только Primary/Secondary: CloseButtonText появился лишь в 15063.
+            var choice = await ShowFlowDialogAsync(new ContentDialog
+            {
+                Title = "Идёт подключение",
+                Content = $"Сейчас идёт подключение к «{current}».\n\n" +
+                          $"Отменить его и подключиться к «{profile.Name}»?",
+                PrimaryButtonText = "Отменить и подключиться",
+                SecondaryButtonText = "Не отменять"
+            }, "идёт подключение");
+
+            bool cancel = choice == ContentDialogResult.Primary;
+            AppLog.W(cancel
+                ? $"  пользователь отменяет текущее подключение ради «{profile.Name}»"
+                : "  пользователь оставил текущее подключение — ничего не делаю");
+            return cancel;
+        }
+
+        // Процесс туннеля занят подключением, которое ещё может закончиться само: фаза
+        // connecting моложе 30 с, или процесс только запущен и сеанса ещё не записал.
+        private static bool IsYoungConnecting(VlessVpnTask.LockState lockState, VlessVpnTask.TunnelState state)
+        {
+            if (lockState != VlessVpnTask.LockState.Held) return false;
+            if (state == null) return true;
+            if (TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseConnecting))
+                return TunnelClient.AgeOf(state) <= StaleConnectingAge;
+            return !TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp) &&
+                   !TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseDown) &&
+                   !TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseFailed);
+        }
+
+        // Тот ли это сервер, к которому идёт подключение. Сравниваем всё, что сеанс о себе
+        // записал, — адрес и имя. Не записал ничего — считаем, что другой: лишний вопрос
+        // лучше молча пропущенного нажатия.
+        private static bool IsSameServer(VlessVpnTask.TunnelState state, VlessProfile p)
+        {
+            if (state == null || p == null) return false;
+            bool hasHost = !string.IsNullOrEmpty(state.Host);
+            bool hasName = !string.IsNullOrEmpty(state.Name);
+            if (!hasHost && !hasName) return false;
+            if (hasHost && !string.Equals(state.Host, p.Address, StringComparison.OrdinalIgnoreCase)) return false;
+            if (hasName && !string.Equals(state.Name, p.Name, StringComparison.Ordinal)) return false;
+            return true;
+        }
+
+        // Процесс туннеля не ушёл за время ожидания после «Отключить». Раньше об этом
+        // говорила только скрытая строка состояния, а кнопка молча возвращала «ПОДКЛЮЧЕН»,
+        // и её жали снова. Сделать тут пользователь может одно — отключить VPN в настройках
+        // системы; туда и предлагаем перейти. Если процесс уйдёт, пока диалог открыт,
+        // приложение закроется по опросу сразу после него, как обычно.
+        private async Task ShowNotReleasedDialogAsync()
+        {
+            var choice = await ShowFlowDialogAsync(new ContentDialog
+            {
+                Title = "Туннель не отключился",
+                Content = $"Процесс туннеля не завершился за {(int)DisconnectWait.TotalSeconds} секунд после отключения.\n\n" +
+                          "Отключите VPN в настройках системы.",
+                PrimaryButtonText = "Открыть настройки VPN",
+                SecondaryButtonText = "Закрыть"
+            }, "туннель не отключился");
+
+            bool open = choice == ContentDialogResult.Primary;
+            AppLog.W(open
+                ? "  пользователь открывает настройки VPN, чтобы отключить туннель там"
+                : "  пользователь закрыл диалог «туннель не отключился»");
+            if (open) await Windows.System.Launcher.LaunchUriAsync(new Uri("ms-settings:network-vpn"));
         }
 
         private async Task ShowNoProfileDialogAsync()
