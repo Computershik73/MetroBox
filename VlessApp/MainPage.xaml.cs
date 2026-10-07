@@ -528,38 +528,38 @@ namespace VlessApp
                 // выполнила, при следующем запуске всё выглядело по-прежнему подключённым,
                 // и нажатие как будто не срабатывало. Теперь ждём, пока туннель отпустит,
                 // и говорим вслух, если он не отпустил.
-                ConnectBtn.IsEnabled = false;
-                StatusText.Text = "Отключение...";
+                //
+                // «Отпустил» — значит процесс туннеля завершился. Прежняя проверка считала
+                // отпущенным любое состояние профиля, кроме Connected (и Disconnecting
+                // тоже), смотрела на первый из двух профилей, а процесс после ответа
+                // системы жил ещё секунды — закрытие, быстрый повторный запуск и
+                // «Подключить» попадали прямо в его разбор.
+                ShowProgress("Отключение...", "ОТКЛЮЧЕНИЕ…");
                 AppLog.Section("ОТКЛЮЧЕНИЕ");
-                try
+
+                await _vpnManager.DisconnectOwnProfilesAsync();
+
+                bool released;
+                if (TunnelClient.ProbePlugin() == VlessVpnTask.LockState.Unknown)
                 {
-                    await _vpnManager.DisconnectOwnProfilesAsync();
-
-                    var mine = await GetProfileAsync() as VpnPlugInProfile;
-                    bool released = mine == null;
-                    for (int i = 0; !released && i < 16; i++)
-                    {
-                        await Task.Delay(500);
-                        var ask = Task.Run(() => ReadVpnState(mine));
-                        if (await Task.WhenAny(ask, Task.Delay(2000)) != ask) continue;
-                        released = ask.Result != VpnManagementConnectionStatus.Connected;
-                        StatusText.Text = $"Отключение... ({(i + 1) / 2 + 1} с)";
-                    }
-
-                    if (released)
-                    {
-                        AppLog.W("  туннель отпущен, закрываю приложение");
-                        HardResetMainPage();
-                        return;
-                    }
-
-                    AppLog.W("  система за 8 секунд туннель не отпустила");
-                    StatusText.Text = "Система не отпускает туннель. Отключите VPN в настройках системы.";
+                    AppLog.W("  замок процесса туннеля не читается — сужу по состоянию профиля, как раньше");
+                    released = await WaitReleasedByProfileStateAsync();
                 }
-                finally
+                else
                 {
-                    ConnectBtn.IsEnabled = true;
+                    released = await TunnelClient.WaitPluginGoneAsync(DisconnectWait, s =>
+                        ShowProgress($"Отключение... {s} с", $"ОТКЛЮЧЕНИЕ… {s} С"));
                 }
+
+                if (released)
+                {
+                    AppLog.W("  туннель отпущен, закрываю приложение");
+                    HardResetMainPage();
+                    return;
+                }
+
+                AppLog.W("  туннель не отпущен — приложение остаётся открытым");
+                StatusText.Text = "Система не отпускает туннель. Отключите VPN в настройках системы.";
             }
             else
             {
@@ -707,6 +707,29 @@ namespace VlessApp
         // Сколько ждать ухода процесса прежнего туннеля перед набором. Плагин ограничивает
         // свой Connect 25 секундами; ещё несколько — на разбор и выход.
         private static readonly TimeSpan PreviousTunnelWait = TimeSpan.FromSeconds(30);
+
+        // Сколько ждать ухода процесса туннеля после кнопки «Отключить». Работающий
+        // туннель разбирается за секунду-две; дольше — значит, что-то не так, и об этом
+        // лучше сказать, чем держать кнопку погашенной.
+        private static readonly TimeSpan DisconnectWait = TimeSpan.FromSeconds(15);
+
+        // Прежний признак «отпущен» — по состоянию профиля и следу адаптера. Остался только
+        // на случай, когда замок процесса туннеля прочитать нельзя.
+        private async Task<bool> WaitReleasedByProfileStateAsync()
+        {
+            var mine = await GetProfileAsync() as VpnPlugInProfile;
+            bool released = mine == null;
+            for (int i = 0; !released && i < 16; i++)
+            {
+                await Task.Delay(500);
+                var ask = Task.Run(() => ReadVpnState(mine));
+                if (await Task.WhenAny(ask, Task.Delay(2000)) != ask) continue;
+                released = ask.Result != VpnManagementConnectionStatus.Connected;
+                StatusText.Text = $"Отключение... ({(i + 1) / 2 + 1} с)";
+            }
+            if (!released) AppLog.W("  система за 8 секунд туннель не отпустила");
+            return released;
+        }
 
         // Процесс прежнего туннеля не ушёл за отведённое время. Открывать настройки молча
         // нельзя: «Подключить» там почти наверняка закончится ошибкой 691, и пользователь
