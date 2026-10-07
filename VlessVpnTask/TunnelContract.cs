@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using Windows.Storage;
 
@@ -209,6 +209,16 @@ namespace VlessVpnTask
         public static long ReadAbortSeq()
         {
             try { return (Settings[AbortSeqKey] as long?) ?? 0; } catch { return 0; }
+        }
+
+        // То же, но сбой чтения отличим от отсутствия ключа. ReadAbortSeq на сбое отдаёт 0,
+        // и если так прочитать точку отсчёта, первая же удачная проверка увидит «рост»
+        // счётчика и отменит подключение, которое никто не отменял.
+        internal static bool TryReadAbortSeq(out long seq)
+        {
+            seq = 0;
+            try { seq = (Settings[AbortSeqKey] as long?) ?? 0; return true; }
+            catch { return false; }
         }
 
         // Только для журнала: когда (по часам приложения) пришла последняя просьба.

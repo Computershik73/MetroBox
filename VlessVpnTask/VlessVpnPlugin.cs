@@ -250,7 +250,9 @@ namespace VlessVpnTask
 
             // Номер просьбы об отмене на момент начала: отменяет только просьба, пришедшая
             // после него. Читаем первым делом, чтобы не пропустить пришедшую посреди Connect.
-            long abortSeq = TunnelContract.ReadAbortSeq();
+            // Не прочиталась — -1: точкой отсчёта станет первое удачное чтение в опросе.
+            long abortSeq;
+            if (!TunnelContract.TryReadAbortSeq(out abortSeq)) abortSeq = -1;
 
             // Прежний Connect, если он вдруг ещё идёт, новому только мешает: отменяем его.
             var cts = new System.Threading.CancellationTokenSource(ConnectBudgetMs);
@@ -284,7 +286,9 @@ namespace VlessVpnTask
                 _abortPoll = new System.Threading.Timer(_ =>
                 {
                     if (cts.IsCancellationRequested) return;
-                    long seq = TunnelContract.ReadAbortSeq();
+                    long seq;
+                    if (!TunnelContract.TryReadAbortSeq(out seq)) return;   // сбой чтения: пропустим тик
+                    if (baselineSeq < 0) { baselineSeq = seq; return; }      // отсчёт не прочитался в начале
                     if (seq <= baselineSeq) return;
                     _connectAborted = true;
                     string at = "";
