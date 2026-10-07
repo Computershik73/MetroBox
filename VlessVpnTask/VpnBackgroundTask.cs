@@ -39,6 +39,10 @@ namespace VlessVpnTask
             int n = System.Threading.Interlocked.Increment(ref _activations);
             FileLog.Important($"[BG TASK] Активация #{n} (pid {TunnelContract.CurrentProcessId()}).");
 
+            // Замок жизни процесса — до того, как плагин начнёт работу: приложение должно
+            // видеть процесс туннеля с самого его рождения. Повторные вызовы ничего не делают.
+            HoldPluginLock();
+
             // Подписку на Disconnected делаем один раз на процесс.
             lock (_gate)
             {
@@ -151,6 +155,72 @@ namespace VlessVpnTask
                     try { FileLog.Important($"[BG TASK] CoreApplication.Exit не удался: {ex.Message}"); } catch { }
                 }
             });
+        }
+
+        // ===================== plugin.alive: процесс туннеля жив =====================
+        //
+        // Приложение не может спросить у системы, жив ли процесс туннеля: статус профиля
+        // говорит «отключено» раньше, чем процесс на самом деле уходит (7 октября — на
+        // 4.4 с, а в худшем случае на минуту). Подключение, набранное в это окно, попадало
+        // в умирающий процесс. Поэтому процесс держит plugin.alive монопольно открытым всю
+        // свою жизнь и НИКОГДА не закрывает его сам: освободить файл может только смерть
+        // процесса. «Свободен» для приложения значит ровно «процесса больше нет».
+        //
+        // С первого раза файл может не открыться: его как раз проверяет приложение, или
+        // ещё жив прежний процесс туннеля. Тогда повторяем каждые 500 мс, пока не займём.
+
+        private static readonly object _lockGate = new object();
+        private static System.IO.FileStream _pluginLock;      // не закрывается никогда
+        private static System.Threading.Timer _lockRetry;
+        private static int _lockAttempts;
+
+        private const int LockRetryMs = 500;
+
+        private static void HoldPluginLock()
+        {
+            lock (_lockGate)
+            {
+                if (_pluginLock != null || _lockRetry != null) return;
+                if (TryTakePluginLock()) return;
+                try
+                {
+                    _lockRetry = new System.Threading.Timer(_ => RetryPluginLock(), null, LockRetryMs, LockRetryMs);
+                }
+                catch (Exception ex) { FileLog.Important($"[LOCK] Не удалось завести таймер повторов: {ex.Message}"); }
+            }
+        }
+
+        private static void RetryPluginLock()
+        {
+            lock (_lockGate)
+            {
+                if (_pluginLock != null) return;
+                if (!TryTakePluginLock()) return;
+                try { _lockRetry?.Dispose(); } catch { }
+                _lockRetry = null;
+            }
+        }
+
+        // Только под _lockGate.
+        private static bool TryTakePluginLock()
+        {
+            int attempt = ++_lockAttempts;
+            var fs = TunnelContract.TryHoldLock(TunnelContract.PluginLockName);
+            if (fs != null)
+            {
+                _pluginLock = fs;
+                FileLog.Important($"[LOCK] plugin.alive занят (pid {TunnelContract.CurrentProcessId()})"
+                                  + (attempt > 1 ? $" с попытки {attempt}." : "."));
+                return true;
+            }
+
+            // Первую неудачу пишем сразу, дальше — раз в пять секунд: если файл держит
+            // прежний процесс туннеля, это видно по журналу, но строки не льются потоком.
+            if (attempt == 1)
+                FileLog.Important($"[LOCK] plugin.alive занять не удалось — файл держит другой процесс или его проверяет приложение. Повторяю каждые {LockRetryMs} мс.");
+            else if (attempt % 10 == 0)
+                FileLog.Important($"[LOCK] plugin.alive всё ещё не занят (попытка {attempt}).");
+            return false;
         }
 
         // Complete() — разрешение системе снять задачу. Завершаем все накопленные
