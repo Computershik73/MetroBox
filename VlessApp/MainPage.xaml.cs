@@ -215,9 +215,10 @@ namespace VlessApp
             IsRedirectingToSettings = false;
 
             // Пока приложение спало, туннель мог подняться или опуститься: ответы об адаптере,
-            // полученные до сна, о нынешнем сеансе ничего не говорят.
-            _lastAdapterUp = null;
-            _adapterMissing.Reset();
+            // полученные или начатые до сна, о нынешнем сеансе ничего не говорят. Здесь только
+            // сдвигаем эпоху — Resuming может прийти не в потоке интерфейса, а учёт адаптера
+            // живёт в нём; сбросит его первый же ответ новой эпохи.
+            System.Threading.Interlocked.Increment(ref _adapterEpoch);
         }
 
         private async Task<IVpnProfile> GetProfileAsync()
@@ -273,25 +274,81 @@ namespace VlessApp
         // без Disconnect туннеля, снова давала отсчёт и ошибку на каждое подключение.
         //
         // Время пропажи привязывается к записи, которую оценивают: отсрочка отсчитывается от
-        // более позднего из двух моментов — когда пропал адаптер и когда записан «up». Без
-        // этого секундомер, запущенный ещё до сеанса (приложение долго висело отключённым),
-        // объявлял свежий живой сеанс «устаревшим»: нажатие на строку переписывало его
-        // настройки, а успешный повторный набор системой закрывал приложение.
+        // более позднего из двух моментов — когда пропал адаптер и когда приложение впервые
+        // увидело эту запись. Без этого секундомер, запущенный ещё до сеанса, объявлял свежий
+        // живой сеанс «устаревшим»: нажатие на строку переписывало его настройки, а успешный
+        // повторный набор системой закрывал приложение.
+        //
+        // Всё время меряется монотонно и только здесь, в процессе приложения. Метку времени
+        // записи (AtUtcTicks — часы плагина) с часами приложения не сравниваем: стоит сети
+        // перевести часы назад, и «возраст» записи уходит в минус — устаревшая запись «up»
+        // тогда не распознавалась бы столько, на сколько перевели часы.
         private readonly System.Diagnostics.Stopwatch _adapterMissing = new System.Diagnostics.Stopwatch();
         private bool? _lastAdapterUp;
-        private DateTime _adapterAnswerAtUtc;
+
+        // К какому моменту, записи и «эпохе» относится последний ответ. Эпоха растёт при каждом
+        // возврате приложения из фона: ответ, начатый до сна, о нынешнем сеансе не говорит
+        // ничего, даже если его продолжение выполнится уже после пробуждения.
+        private long _answerAskedTs;
+        private string _answerRecordKey;
+        private int _answerEpoch = -1;
+        private static int _adapterEpoch;
+
+        // С какого момента приложение видит нынешнюю запись сеанса.
+        private string _recordKey;
+        private readonly System.Diagnostics.Stopwatch _recordSeen = new System.Diagnostics.Stopwatch();
 
         // Ответу, которому больше этого, без нового вопроса не верим: он мог быть дан до того,
         // как туннель поднялся или опустился.
         private static readonly TimeSpan AdapterAnswerFreshness = TimeSpan.FromSeconds(1.5);
 
-        // Спросить систему и учесть ответ. null — проверка не ответила.
+        // Ответ, шедший дольше этого, не принимаем: сама проверка сдаётся через 3 с, так что
+        // дольше она идёт, только если приложение уснуло на полпути.
+        private static readonly TimeSpan AdapterAnswerBudget = TimeSpan.FromSeconds(3.5);
+
+        private static string RecordKey(VlessVpnTask.TunnelState s)
+        {
+            return s == null ? "" : s.Sid + "|" + s.Gen + "|" + s.Pid + "|" + s.Phase + "|" + s.AtUtcTicks;
+        }
+
+        // Сколько приложение уже видит эту запись сеанса (по монотонным часам).
+        private TimeSpan RecordSeenFor(VlessVpnTask.TunnelState state)
+        {
+            string key = RecordKey(state);
+            if (!string.Equals(key, _recordKey, StringComparison.Ordinal) || !_recordSeen.IsRunning)
+            {
+                _recordKey = key;
+                _recordSeen.Restart();
+            }
+            return _recordSeen.Elapsed;
+        }
+
+        private static TimeSpan SinceTimestamp(long ts)
+        {
+            long ticks = System.Diagnostics.Stopwatch.GetTimestamp() - ts;
+            return TimeSpan.FromSeconds((double)ticks / System.Diagnostics.Stopwatch.Frequency);
+        }
+
+        // Спросить систему и учесть ответ. null — проверка не ответила, ответ пересёк сон
+        // приложения или застрял дольше бюджета.
         private async Task<TimeSpan?> ObserveAdapterAsync()
         {
+            int epoch = System.Threading.Volatile.Read(ref _adapterEpoch);
+            string key = RecordKey(VlessVpnTask.TunnelContract.ReadState());
+            long asked = System.Diagnostics.Stopwatch.GetTimestamp();
+
             bool? up = await TunAdapterUpAsync();
             if (up == null) return null;
+            if (System.Threading.Volatile.Read(ref _adapterEpoch) != epoch) return null;
+            if (SinceTimestamp(asked) > AdapterAnswerBudget) return null;
+
+            // Первый ответ после сна: пропажу считаем заново — прежний счёт шёл и во сне.
+            if (_answerEpoch != epoch) _adapterMissing.Reset();
+            _answerEpoch = epoch;
+            _answerAskedTs = asked;
+            _answerRecordKey = key;
             _lastAdapterUp = up;
-            _adapterAnswerAtUtc = DateTime.UtcNow;
+
             if (up.Value)
             {
                 _adapterMissing.Reset();
@@ -308,15 +365,15 @@ namespace VlessApp
             return missing == null ? (TimeSpan?)null : EffectiveMissing(missing.Value, state);
         }
 
-        // Сколько адаптера нет применительно к записи «up»: не дольше, чем существует сама
-        // запись. Ноль — адаптер есть; пропажа никогда не бывает нулём (не меньше тика).
-        private static TimeSpan EffectiveMissing(TimeSpan missing, VlessVpnTask.TunnelState state)
+        // Сколько адаптера нет применительно к записи «up»: не дольше, чем приложение видит
+        // саму запись. Ноль — адаптер есть; пропажа никогда не бывает нулём (не меньше тика).
+        private TimeSpan EffectiveMissing(TimeSpan missing, VlessVpnTask.TunnelState state)
         {
             if (missing == TimeSpan.Zero) return TimeSpan.Zero;
             if (TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp))
             {
-                TimeSpan age = TunnelClient.AgeOf(state);
-                if (age < missing) missing = age;
+                TimeSpan seen = RecordSeenFor(state);
+                if (seen < missing) missing = seen;
             }
             return missing.Ticks < 1 ? TimeSpan.FromTicks(1) : missing;
         }
@@ -329,14 +386,14 @@ namespace VlessApp
         }
 
         // Последний учтённый ответ применительно к записи — без нового вызова системы. null —
-        // ответа нет, он старше AdapterAnswerFreshness или дан раньше, чем сделана запись:
-        // такой ответ ничего не говорит о нынешнем сеансе.
+        // ответа нет, он старше AdapterAnswerFreshness, получен до сна приложения или задан
+        // при другой записи сеанса: такой ответ ничего не говорит о нынешнем сеансе.
         private TimeSpan? CachedAdapterMissing(VlessVpnTask.TunnelState state)
         {
             if (_lastAdapterUp == null) return null;
-            DateTime now = DateTime.UtcNow;
-            if (now - _adapterAnswerAtUtc > AdapterAnswerFreshness) return null;
-            if (state != null && state.AtUtcTicks > 0 && _adapterAnswerAtUtc.Ticks < state.AtUtcTicks) return null;
+            if (_answerEpoch != System.Threading.Volatile.Read(ref _adapterEpoch)) return null;
+            if (SinceTimestamp(_answerAskedTs) > AdapterAnswerFreshness) return null;
+            if (!string.Equals(_answerRecordKey, RecordKey(state), StringComparison.Ordinal)) return null;
             return EffectiveMissing(_lastAdapterUp.Value ? TimeSpan.Zero : MissingFor(), state);
         }
 
