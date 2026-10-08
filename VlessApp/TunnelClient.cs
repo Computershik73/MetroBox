@@ -9,25 +9,31 @@ namespace VlessApp
 {
     // Сторона приложения в договоре с процессом туннеля (VlessVpnTask/TunnelContract.cs).
     //
-    // Главный вопрос, который приложению надо уметь задать, — жив ли ещё процесс
-    // туннеля. Ответ системы «Ok» на DisconnectProfileAsync этого не значит: в журнале
-    // 7 октября «Ok» пришёл в 15:54:08.5, а прежний процесс доделывал попытки и вышел
-    // только в 15:54:12.9. Настройки VPN открывались через 700 мс после «Ok», и нажатие
-    // «Подключить» могло попасть в умирающий процесс — вероятный источник 691.
+    // Процесс туннеля и сеанс туннеля — разные вещи. Плагин держит plugin.alive всю жизнь
+    // процесса, но временем жизни процесса распоряжается система: после конца сеанса он
+    // может жить сколько угодно (так устроен и эталонный пример Microsoft). 1.4.0.5 ждала
+    // именно смерти процесса — и каждое подключение упиралось в 30-секундный отсчёт с
+    // ошибкой в конце, а «замок занят, сеанс кончен» показывалось как «ОТКЛЮЧЕНИЕ…».
     //
-    // Плагин держит plugin.alive монопольно всю свою жизнь и никогда не закрывает:
-    // освободить файл может только смерть процесса. Поэтому «файл свободен» —
-    // единственный честный признак ухода.
+    // Поэтому решения принимаются по сеансу: он активен, если процесс-владелец замка сам
+    // записал фазу up или свежий connecting. Замок нужен только для того, чтобы отличить
+    // запись живого процесса от записи умершего. Ждать имеет смысл одного — пока идущее
+    // подключение бросит попытки (по флагу отмены это четверть секунды), а не ухода
+    // процесса.
     internal static class TunnelClient
     {
-        // Как часто смотреть на замок, пока ждём. Проверка — одна попытка открыть файл,
-        // она дешёвая; чаще четверти секунды смысла нет.
+        // Как часто смотреть на сеанс, пока ждём. Проверка — одна попытка открыть файл и
+        // одно чтение настроек; чаще четверти секунды смысла нет.
         private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(250);
 
-        // Пауза после того, как замок освободился. Процесса уже нет, но система ещё
-        // разбирает сеанс у себя (адаптер, маршруты); набор сразу в эту долю секунды
-        // рискует попасть в её недоделанное состояние.
+        // Пауза после того, как живой сеанс кончился: система ещё разбирает его у себя
+        // (адаптер, маршруты), и набор в эту долю секунды рискует попасть в недоделанное
+        // состояние. Если ждать было нечего, паузы нет.
         private static readonly TimeSpan SettleDelay = TimeSpan.FromMilliseconds(500);
+
+        // Подключение старше этого считается брошенным: плагин сам ограничивает Connect
+        // 25 секундами, записи connecting старше полуминуты верить нельзя.
+        public static readonly TimeSpan ActiveConnectingAge = TimeSpan.FromSeconds(30);
 
         public static LockState ProbePlugin()
         {
@@ -71,25 +77,33 @@ namespace VlessApp
             return since == 0 || state.AtUtcTicks < since;
         }
 
-        // Состояние туннеля по замку его процесса и сеансу, который плагин публикует сам.
-        //   замок свободен            → Disconnected: процесса нет, что бы ни лежало в s_State;
-        //   занят, запись прежнего
-        //   процесса                  → Connecting: новый процесс только запущен;
-        //   занят, фаза up            → Connected;
-        //   занят, фаза connecting    → Connecting (в том числе повторный набор системой
-        //                               поверх живого туннеля — это не обрыв);
-        //   занят, фаза down/failed   → Disconnecting: сеанс кончился (или кончается),
-        //                               процесс доделывает выход;
-        //   занят, сеанса не видно    → Connecting: процесс запущен, но до Connect не дошёл.
+        // Активен ли СЕАНС туннеля: процесс-владелец замка сам записал фазу up или свежий
+        // connecting. Запись прежнего процесса, конец сеанса (down/failed), брошенное
+        // подключение и пустая запись — не сеанс, сколько бы процесс ни жил.
+        public static bool IsSessionActive(LockState lockState, TunnelState state, long lockOwnerPid)
+        {
+            if (lockState != LockState.Held || state == null) return false;
+            if (IsPreviousProcessRecord(lockState, state, lockOwnerPid)) return false;
+            if (IsPhase(state, TunnelContract.PhaseUp)) return true;
+            return IsPhase(state, TunnelContract.PhaseConnecting) && AgeOf(state) <= ActiveConnectingAge;
+        }
+
+        // Состояние туннеля для экрана. tunAdapterUp — есть ли в системе адрес туннеля
+        // (вызывающий проверяет это сам, вне потока интерфейса).
+        //   сеанса нет                 → Disconnected — даже если процесс туннеля ещё жив;
+        //   сеанс up, адаптер есть     → Connected;
+        //   сеанс up, адаптера нет     → Disconnected: система погасила туннель, не дав
+        //                                плагину дойти до Disconnect, и запись осталась
+        //                                висеть «up» — раньше это показывалось «ПОДКЛЮЧЕН»;
+        //   свежий connecting          → Connecting.
         // Unknown сюда не передают: по нему ничего не решаем, вызывающий откатывается к
         // прежнему опросу профиля.
-        public static VpnManagementConnectionStatus StatusOf(LockState lockState, TunnelState state, long lockOwnerPid)
+        public static VpnManagementConnectionStatus StatusOf(LockState lockState, TunnelState state,
+                                                             long lockOwnerPid, bool tunAdapterUp)
         {
-            if (lockState != LockState.Held) return VpnManagementConnectionStatus.Disconnected;
-            if (IsPreviousProcessRecord(lockState, state, lockOwnerPid)) return VpnManagementConnectionStatus.Connecting;
-            if (IsPhase(state, TunnelContract.PhaseUp)) return VpnManagementConnectionStatus.Connected;
-            if (IsPhase(state, TunnelContract.PhaseDown) || IsPhase(state, TunnelContract.PhaseFailed))
-                return VpnManagementConnectionStatus.Disconnecting;
+            if (!IsSessionActive(lockState, state, lockOwnerPid)) return VpnManagementConnectionStatus.Disconnected;
+            if (IsPhase(state, TunnelContract.PhaseUp))
+                return tunAdapterUp ? VpnManagementConnectionStatus.Connected : VpnManagementConnectionStatus.Disconnected;
             return VpnManagementConnectionStatus.Connecting;
         }
 
@@ -112,41 +126,49 @@ namespace VlessApp
             return sb.ToString();
         }
 
-        // Ждать, пока процесс туннеля завершится. true — его нет (и выдержана пауза после
-        // ухода); false — за max он так и не ушёл. secondsLeft получает оставшиеся секунды
-        // при каждой их смене — для обратного отсчёта на экране; вызывается в том же
-        // контексте, из которого ждут, то есть на потоке интерфейса.
+        // Дождаться, пока активного сеанса не станет. Сеанса нет с самого начала — true
+        // сразу, без паузы и без строки про ожидание: это обычный случай, и он не должен
+        // стоить пользователю ни секунды. Шло подключение — флаг отмены (его пишет
+        // DisconnectOwnProfilesAsync) обрывает его за четверть секунды; был поднят туннель —
+        // система разбирает его за секунду-две. false — за max сеанс не кончился.
+        // secondsLeft получает оставшиеся секунды при каждой их смене — для отсчёта на
+        // кнопке; вызывается на потоке интерфейса.
         //
-        // Если замок прочитать нельзя (Unknown), ждать нечего и нечем: возвращаем true
-        // сразу и пишем об этом в журнал. Вызывающий, которому важна разница, проверяет
-        // ProbePlugin() сам до вызова и откатывается к прежним признакам.
-        public static async Task<bool> WaitPluginGoneAsync(TimeSpan max, Action<int> secondsLeft)
+        // Замок не читается (Unknown) — судить нечем: true сразу, с записью в журнал.
+        public static async Task<bool> WaitSessionInactiveAsync(TimeSpan max, Action<int> secondsLeft)
         {
             var sw = Stopwatch.StartNew();
-            AppLog.W("  жду ухода процесса туннеля…");
-
+            bool waited = false;
             int lastShown = -1;
             while (true)
             {
-                LockState state = ProbePlugin();
-
-                if (state == LockState.Unknown)
+                LockState lockState = ProbePlugin();
+                if (lockState == LockState.Unknown)
                 {
-                    AppLog.W("  замок процесса туннеля не читается — дождаться ухода нечем, иду дальше");
+                    AppLog.W("  замок процесса туннеля не читается — сеанс не проверить, иду дальше");
                     return true;
                 }
 
-                if (state == LockState.Free)
+                var state = TunnelContract.ReadState();
+                long owner = LockOwnerPid();
+                if (!IsSessionActive(lockState, state, owner))
                 {
-                    AppLog.W($"  ушёл за {sw.ElapsedMilliseconds} мс");
+                    if (!waited) return true;
+                    AppLog.W($"  сеанс туннеля кончился за {sw.ElapsedMilliseconds} мс");
                     await Task.Delay(SettleDelay);
                     return true;
+                }
+
+                if (!waited)
+                {
+                    waited = true;
+                    AppLog.W("  жду конца сеанса туннеля: " + Describe(lockState, state, owner));
                 }
 
                 TimeSpan left = max - sw.Elapsed;
                 if (left <= TimeSpan.Zero)
                 {
-                    AppLog.W($"  процесс туннеля не ушёл за {(int)max.TotalSeconds} с");
+                    AppLog.W($"  сеанс туннеля не кончился за {(int)max.TotalSeconds} с: " + Describe(lockState, state, owner));
                     return false;
                 }
 
