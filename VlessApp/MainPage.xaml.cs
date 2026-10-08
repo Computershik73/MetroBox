@@ -286,10 +286,13 @@ namespace VlessApp
         private readonly System.Diagnostics.Stopwatch _adapterMissing = new System.Diagnostics.Stopwatch();
         private bool? _lastAdapterUp;
 
-        // К какому моменту, записи и «эпохе» относится последний ответ. Эпоха растёт при каждом
-        // возврате приложения из фона: ответ, начатый до сна, о нынешнем сеансе не говорит
-        // ничего, даже если его продолжение выполнится уже после пробуждения.
-        private long _answerAskedTs;
+        // Когда пришёл последний ответ, при какой записи сеанса задан вопрос и к какой «эпохе»
+        // он относится. Эпоха растёт при каждом возврате приложения из фона: ответ, начатый до
+        // сна, о нынешнем сеансе не говорит ничего, даже если его продолжение выполнится уже
+        // после пробуждения. Свежесть меряется от прихода ответа, а не от вопроса: проверка
+        // может идти до 3 с, и ответ, отсчитанный от вопроса, устаревал бы в ту же секунду,
+        // как пришёл, — от смены туннеля за это время защищают ключ записи и эпоха.
+        private long _answerTs;
         private string _answerRecordKey;
         private int _answerEpoch = -1;
         private static int _adapterEpoch;
@@ -345,7 +348,7 @@ namespace VlessApp
             // Первый ответ после сна: пропажу считаем заново — прежний счёт шёл и во сне.
             if (_answerEpoch != epoch) _adapterMissing.Reset();
             _answerEpoch = epoch;
-            _answerAskedTs = asked;
+            _answerTs = System.Diagnostics.Stopwatch.GetTimestamp();
             _answerRecordKey = key;
             _lastAdapterUp = up;
 
@@ -392,7 +395,7 @@ namespace VlessApp
         {
             if (_lastAdapterUp == null) return null;
             if (_answerEpoch != System.Threading.Volatile.Read(ref _adapterEpoch)) return null;
-            if (SinceTimestamp(_answerAskedTs) > AdapterAnswerFreshness) return null;
+            if (SinceTimestamp(_answerTs) > AdapterAnswerFreshness) return null;
             if (!string.Equals(_answerRecordKey, RecordKey(state), StringComparison.Ordinal)) return null;
             return EffectiveMissing(_lastAdapterUp.Value ? TimeSpan.Zero : MissingFor(), state);
         }
