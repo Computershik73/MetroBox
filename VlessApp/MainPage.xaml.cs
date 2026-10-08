@@ -261,15 +261,67 @@ namespace VlessApp
             return ask.Result;
         }
 
+        // Общий учёт адаптера туннеля: сколько его уже нет в системе. Им пользуются опрос,
+        // ожидания в потоках кнопки, сверка при запуске и проверка при выборе строки — чтобы
+        // у всех было одно правило, когда запись «up» ещё жива. Раньше экран требовал
+        // адаптер, а ожидание перед набором — нет, и запись «up», оставшаяся от погашенного
+        // без Disconnect туннеля, снова давала отсчёт и ошибку на каждое подключение.
+        private readonly System.Diagnostics.Stopwatch _adapterMissing = new System.Diagnostics.Stopwatch();
+        private bool? _lastAdapterUp;
+
+        // Спросить систему и учесть ответ. null — проверка не ответила.
+        private async Task<TimeSpan?> ObserveAdapterAsync()
+        {
+            bool? up = await TunAdapterUpAsync();
+            if (up == null) return null;
+            _lastAdapterUp = up;
+            if (up.Value)
+            {
+                _adapterMissing.Reset();
+                return TimeSpan.Zero;
+            }
+            if (!_adapterMissing.IsRunning) _adapterMissing.Start();
+            return MissingFor();
+        }
+
+        // Сколько адаптера нет — не меньше одного тика: ноль означает «адаптер есть», и
+        // только что запущенный секундомер не должен с ним совпасть.
+        private TimeSpan MissingFor()
+        {
+            return TimeSpan.FromTicks(Math.Max(1, _adapterMissing.Elapsed.Ticks));
+        }
+
+        // Последний учтённый ответ — без нового вызова системы. null — ответа ещё не было.
+        private TimeSpan? CachedAdapterMissing()
+        {
+            if (_lastAdapterUp == null) return null;
+            return _lastAdapterUp.Value ? TimeSpan.Zero : MissingFor();
+        }
+
+        // Подтверждает ли адаптер запись «up» для экрана. Адаптер есть — да. Пропал недавно
+        // (меньше AdapterGrace) — да, только если туннель уже показан подключённым: один
+        // пропущенный ответ не должен закрывать приложение (переход «подключён → отключён»
+        // закрывает его). Свежую запись «up» без адаптера подключённой не показываем.
+        private bool UpCountsAsConnected(TimeSpan missing)
+        {
+            if (missing == TimeSpan.Zero) return true;
+            if (missing < TunnelClient.AdapterGrace) return _isConnected;
+            return false;
+        }
+
         // Нет активного сеанса туннеля — настройки туннеля (v_*) можно писать. Процесс
         // туннеля при этом может быть жив: после конца сеанса он живёт, сколько решит
-        // система. Замок не читается — как раньше: пишем.
-        private static bool NoActiveTunnelSession()
+        // система. Запись «up», у которой адаптера нет дольше AdapterGrace, сеансом не
+        // считается. Замок не читается — как раньше: пишем.
+        private bool NoActiveTunnelSession()
         {
             var lockState = TunnelClient.ProbePlugin();
             if (lockState == VlessVpnTask.LockState.Unknown) return true;
-            return !TunnelClient.IsSessionActive(lockState, VlessVpnTask.TunnelContract.ReadState(),
-                                                 TunnelClient.LockOwnerPid());
+            var state = VlessVpnTask.TunnelContract.ReadState();
+            if (!TunnelClient.IsSessionActive(lockState, state, TunnelClient.LockOwnerPid())) return true;
+            if (!TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp)) return false;
+            TimeSpan? missing = CachedAdapterMissing();
+            return missing != null && missing.Value >= TunnelClient.AdapterGrace;
         }
 
         // Сверка с тем, что осталось от прошлой жизни, — до того, как кнопка питания станет
@@ -311,8 +363,14 @@ namespace VlessApp
                 return;
             }
 
-            bool adapter = (await TunAdapterUpAsync()) ?? false;
-            var status = TunnelClient.StatusOf(lockState, state, owner, adapter);
+            // Неизвестно, есть ли адаптер, — живой по записи сеанс показываем подключающимся:
+            // «подключён» без подтверждения неправда, «отключён» — повод нажать и сорвать его.
+            TimeSpan? missing = await ObserveAdapterAsync();
+            bool adapter = missing == TimeSpan.Zero;
+            var status = missing == null
+                ? (TunnelClient.IsSessionActive(lockState, state, owner)
+                    ? VpnManagementConnectionStatus.Connecting : VpnManagementConnectionStatus.Disconnected)
+                : TunnelClient.StatusOf(lockState, state, owner, UpCountsAsConnected(missing.Value));
 
             if (status == VpnManagementConnectionStatus.Connected)
             {
@@ -508,14 +566,16 @@ namespace VlessApp
                 // Адаптер туннеля — подтверждение «up»: процесс, которому система погасила
                 // туннель без Disconnect, так и держит запись «up». Не ответило — оставляем
                 // прежнее состояние до следующего тика.
-                bool? adapter = await TunAdapterUpAsync();
-                if (adapter == null) return;
+                TimeSpan? missing = await ObserveAdapterAsync();
+                if (missing == null) return;
 
                 var state = VlessVpnTask.TunnelContract.ReadState();
                 long owner = TunnelClient.LockOwnerPid();
-                var status = TunnelClient.StatusOf(lockState, state, owner, adapter.Value);
+                var status = TunnelClient.StatusOf(lockState, state, owner, UpCountsAsConnected(missing.Value));
                 LogTunnelState(status + " — " + TunnelClient.Describe(lockState, state, owner) +
-                               (adapter.Value ? ", адаптер есть" : ", адаптера нет"));
+                               (missing.Value == TimeSpan.Zero ? ", адаптер есть"
+                                : missing.Value < TunnelClient.AdapterGrace ? ", адаптер только что пропал"
+                                : ", адаптера нет"));
 
                 // Сеанса нет — отложенный выбор можно писать. До ApplyVpnStatus: при переходе
                 // «подключён → отключён» оно закрывает приложение.
@@ -826,13 +886,16 @@ namespace VlessApp
         // оставляем прежнее: по нему ничего не решаем.
         private void RefreshTunnelStatus()
         {
+            // По учтённому ответу об адаптере, без нового вызова системы: этот метод идёт в
+            // потоке интерфейса сразу после потока кнопки, когда служба VPN как раз занята
+            // разрывом и её вызовы умеют задуматься на секунды. Ответа ещё не было —
+            // оставляем прежнее, опрос поправит.
             var lockState = TunnelClient.ProbePlugin();
             if (lockState == VlessVpnTask.LockState.Unknown) return;
-            bool adapter;
-            try { adapter = IsVpnInterfaceActive() || IsVpnProfileConnectedByIana(); }
-            catch { adapter = false; }
+            TimeSpan? missing = CachedAdapterMissing();
+            if (missing == null) return;
             _tunnelStatus = TunnelClient.StatusOf(lockState, VlessVpnTask.TunnelContract.ReadState(),
-                                                  TunnelClient.LockOwnerPid(), adapter);
+                                                  TunnelClient.LockOwnerPid(), UpCountsAsConnected(missing.Value));
         }
 
         // Ход долгого ожидания. Строка состояния в разметке скрыта (StatusText Collapsed —
@@ -880,7 +943,8 @@ namespace VlessApp
                 await _vpnManager.DisconnectOwnProfilesAsync();
 
                 bool released = await TunnelClient.WaitSessionInactiveAsync(DisconnectWait, s =>
-                                    ShowProgress($"Отключение... {s} с", $"ОТКЛЮЧЕНИЕ… {s} С"))
+                                    ShowProgress($"Отключение... {s} с", $"ОТКЛЮЧЕНИЕ… {s} С"),
+                                    ObserveAdapterAsync)
                                 && await WaitReleasedByProfileStateAsync();
 
                 if (released)
@@ -1028,7 +1092,8 @@ namespace VlessApp
                 await _vpnManager.DisconnectOwnProfilesAsync();
 
                 if (!await TunnelClient.WaitSessionInactiveAsync(PreviousSessionWait, s =>
-                        ShowProgress($"Жду конца прежнего сеанса… {s} с", $"ЖДУ… {s} С")))
+                        ShowProgress($"Жду конца прежнего сеанса… {s} с", $"ЖДУ… {s} С"),
+                        ObserveAdapterAsync))
                 {
                     if (!await AskOpenSettingsAnywayAsync())
                     {
@@ -1241,12 +1306,26 @@ namespace VlessApp
             bool previous = TunnelClient.IsPreviousProcessRecord(lockState, state, owner);
             string seen = TunnelClient.Describe(lockState, state, owner);
 
-            if (!previous && TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp) &&
-                ((await TunAdapterUpAsync()) ?? false))
+            if (!previous && TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp))
             {
-                AppLog.W("  туннель уже поднят — подхватываю его, заново не набираю (" + seen + ")");
-                ApplyVpnStatus(VpnManagementConnectionStatus.Connected, TunnelDisplayName(state), state.Host);
-                return false;
+                TimeSpan? missing = await ObserveAdapterAsync();
+                if (missing == null)
+                {
+                    // Проверка адаптера не ответила, а запись говорит «туннель поднят». Срывать
+                    // его на догадке нельзя: раньше «не ответило» считалось «адаптера нет», и
+                    // нажатие могло отключить живой туннель.
+                    AppLog.W("  запись «up», а проверка адаптера не ответила — живой туннель не трогаю (" + seen + ")");
+                    StatusText.Text = "Проверяю туннель… Нажмите ещё раз.";
+                    return false;
+                }
+                if (missing.Value == TimeSpan.Zero)
+                {
+                    AppLog.W("  туннель уже поднят — подхватываю его, заново не набираю (" + seen + ")");
+                    ApplyVpnStatus(VpnManagementConnectionStatus.Connected, TunnelDisplayName(state), state.Host);
+                    return false;
+                }
+                // Адаптера нет: туннель разбирается или запись устарела — ожидание перед набором
+                // решит это само (не дольше AdapterGrace после пропажи адаптера).
             }
 
             if (!IsYoungConnecting(lockState, state, owner)) return true;

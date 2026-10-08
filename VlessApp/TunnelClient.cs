@@ -35,6 +35,11 @@ namespace VlessApp
         // 25 секундами, записи connecting старше полуминуты верить нельзя.
         public static readonly TimeSpan ActiveConnectingAge = TimeSpan.FromSeconds(30);
 
+        // Сколько запись «up» ещё считается живой после того, как адаптер туннеля пропал:
+        // система разбирает туннель секунду-две, и всё это время плагин ещё не успел
+        // записать «down». Дольше — запись устарела: туннель погашен без Disconnect.
+        public static readonly TimeSpan AdapterGrace = TimeSpan.FromSeconds(3);
+
         public static LockState ProbePlugin()
         {
             return TunnelContract.ProbeLock(TunnelContract.PluginLockName);
@@ -88,22 +93,23 @@ namespace VlessApp
             return IsPhase(state, TunnelContract.PhaseConnecting) && AgeOf(state) <= ActiveConnectingAge;
         }
 
-        // Состояние туннеля для экрана. tunAdapterUp — есть ли в системе адрес туннеля
-        // (вызывающий проверяет это сам, вне потока интерфейса).
-        //   сеанса нет                 → Disconnected — даже если процесс туннеля ещё жив;
-        //   сеанс up, адаптер есть     → Connected;
-        //   сеанс up, адаптера нет     → Disconnected: система погасила туннель, не дав
-        //                                плагину дойти до Disconnect, и запись осталась
-        //                                висеть «up» — раньше это показывалось «ПОДКЛЮЧЕН»;
-        //   свежий connecting          → Connecting.
+        // Состояние туннеля для экрана. upCounts — подтверждает ли адаптер туннеля запись
+        // «up»; это решает вызывающий по своему учёту адаптера (MainPage.UpCountsAsConnected).
+        //   сеанса нет                    → Disconnected — даже если процесс туннеля ещё жив;
+        //   сеанс up и адаптер это        → Connected;
+        //   подтверждает
+        //   сеанс up без подтверждения     → Disconnected: система погасила туннель, не дав
+        //                                   плагину дойти до Disconnect, и запись осталась
+        //                                   висеть «up» — раньше это показывалось «ПОДКЛЮЧЕН»;
+        //   свежий connecting             → Connecting.
         // Unknown сюда не передают: по нему ничего не решаем, вызывающий откатывается к
         // прежнему опросу профиля.
         public static VpnManagementConnectionStatus StatusOf(LockState lockState, TunnelState state,
-                                                             long lockOwnerPid, bool tunAdapterUp)
+                                                             long lockOwnerPid, bool upCounts)
         {
             if (!IsSessionActive(lockState, state, lockOwnerPid)) return VpnManagementConnectionStatus.Disconnected;
             if (IsPhase(state, TunnelContract.PhaseUp))
-                return tunAdapterUp ? VpnManagementConnectionStatus.Connected : VpnManagementConnectionStatus.Disconnected;
+                return upCounts ? VpnManagementConnectionStatus.Connected : VpnManagementConnectionStatus.Disconnected;
             return VpnManagementConnectionStatus.Connecting;
         }
 
@@ -135,7 +141,13 @@ namespace VlessApp
         // кнопке; вызывается на потоке интерфейса.
         //
         // Замок не читается (Unknown) — судить нечем: true сразу, с записью в журнал.
-        public static async Task<bool> WaitSessionInactiveAsync(TimeSpan max, Action<int> secondsLeft)
+        //
+        // adapterMissingFor — общий учёт адаптера туннеля (сколько его уже нет; null — проверка
+        // не ответила). Запись «up», у которой адаптера нет дольше AdapterGrace, — не сеанс:
+        // туннель погашен без Disconnect, и запись так и висела бы, а ожидание кончалось бы
+        // отсчётом и ошибкой на каждое подключение.
+        public static async Task<bool> WaitSessionInactiveAsync(TimeSpan max, Action<int> secondsLeft,
+                                                                Func<Task<TimeSpan?>> adapterMissingFor)
         {
             var sw = Stopwatch.StartNew();
             bool waited = false;
@@ -157,6 +169,16 @@ namespace VlessApp
                     AppLog.W($"  сеанс туннеля кончился за {sw.ElapsedMilliseconds} мс");
                     await Task.Delay(SettleDelay);
                     return true;
+                }
+
+                if (adapterMissingFor != null && IsPhase(state, TunnelContract.PhaseUp))
+                {
+                    TimeSpan? missing = await adapterMissingFor();
+                    if (missing != null && missing.Value >= AdapterGrace)
+                    {
+                        AppLog.W($"  запись «up» есть, а адаптера туннеля нет уже {(int)missing.Value.TotalSeconds} с — туннеля на деле нет, иду дальше");
+                        return true;
+                    }
                 }
 
                 if (!waited)
