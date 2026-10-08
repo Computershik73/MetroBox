@@ -142,12 +142,12 @@ namespace VlessApp
         //
         // Замок не читается (Unknown) — судить нечем: true сразу, с записью в журнал.
         //
-        // adapterMissingFor — общий учёт адаптера туннеля (сколько его уже нет; null — проверка
-        // не ответила). Запись «up», у которой адаптера нет дольше AdapterGrace, — не сеанс:
-        // туннель погашен без Disconnect, и запись так и висела бы, а ожидание кончалось бы
-        // отсчётом и ошибкой на каждое подключение.
+        // adapterMissingFor — общий учёт адаптера туннеля: сколько его уже нет применительно к
+        // этой записи сеанса (null — проверка не ответила). Запись «up», у которой адаптера нет
+        // дольше AdapterGrace, — не сеанс: туннель погашен без Disconnect, и запись так и
+        // висела бы, а ожидание кончалось бы отсчётом и ошибкой на каждое подключение.
         public static async Task<bool> WaitSessionInactiveAsync(TimeSpan max, Action<int> secondsLeft,
-                                                                Func<Task<TimeSpan?>> adapterMissingFor)
+                                                                Func<TunnelState, Task<TimeSpan?>> adapterMissingFor)
         {
             var sw = Stopwatch.StartNew();
             bool waited = false;
@@ -173,7 +173,7 @@ namespace VlessApp
 
                 if (adapterMissingFor != null && IsPhase(state, TunnelContract.PhaseUp))
                 {
-                    TimeSpan? missing = await adapterMissingFor();
+                    TimeSpan? missing = await adapterMissingFor(state);
                     if (missing != null && missing.Value >= AdapterGrace)
                     {
                         AppLog.W($"  запись «up» есть, а адаптера туннеля нет уже {(int)missing.Value.TotalSeconds} с — туннеля на деле нет, иду дальше");

@@ -213,6 +213,11 @@ namespace VlessApp
             _cachedProfile = null;
             _isCheckingStatus = false;
             IsRedirectingToSettings = false;
+
+            // Пока приложение спало, туннель мог подняться или опуститься: ответы об адаптере,
+            // полученные до сна, о нынешнем сеансе ничего не говорят.
+            _lastAdapterUp = null;
+            _adapterMissing.Reset();
         }
 
         private async Task<IVpnProfile> GetProfileAsync()
@@ -266,8 +271,19 @@ namespace VlessApp
         // у всех было одно правило, когда запись «up» ещё жива. Раньше экран требовал
         // адаптер, а ожидание перед набором — нет, и запись «up», оставшаяся от погашенного
         // без Disconnect туннеля, снова давала отсчёт и ошибку на каждое подключение.
+        //
+        // Время пропажи привязывается к записи, которую оценивают: отсрочка отсчитывается от
+        // более позднего из двух моментов — когда пропал адаптер и когда записан «up». Без
+        // этого секундомер, запущенный ещё до сеанса (приложение долго висело отключённым),
+        // объявлял свежий живой сеанс «устаревшим»: нажатие на строку переписывало его
+        // настройки, а успешный повторный набор системой закрывал приложение.
         private readonly System.Diagnostics.Stopwatch _adapterMissing = new System.Diagnostics.Stopwatch();
         private bool? _lastAdapterUp;
+        private DateTime _adapterAnswerAtUtc;
+
+        // Ответу, которому больше этого, без нового вопроса не верим: он мог быть дан до того,
+        // как туннель поднялся или опустился.
+        private static readonly TimeSpan AdapterAnswerFreshness = TimeSpan.FromSeconds(1.5);
 
         // Спросить систему и учесть ответ. null — проверка не ответила.
         private async Task<TimeSpan?> ObserveAdapterAsync()
@@ -275,6 +291,7 @@ namespace VlessApp
             bool? up = await TunAdapterUpAsync();
             if (up == null) return null;
             _lastAdapterUp = up;
+            _adapterAnswerAtUtc = DateTime.UtcNow;
             if (up.Value)
             {
                 _adapterMissing.Reset();
@@ -284,6 +301,26 @@ namespace VlessApp
             return MissingFor();
         }
 
+        // То же — сразу применительно к записи сеанса (для ожиданий в потоках кнопки).
+        private async Task<TimeSpan?> ObserveAdapterForAsync(VlessVpnTask.TunnelState state)
+        {
+            TimeSpan? missing = await ObserveAdapterAsync();
+            return missing == null ? (TimeSpan?)null : EffectiveMissing(missing.Value, state);
+        }
+
+        // Сколько адаптера нет применительно к записи «up»: не дольше, чем существует сама
+        // запись. Ноль — адаптер есть; пропажа никогда не бывает нулём (не меньше тика).
+        private static TimeSpan EffectiveMissing(TimeSpan missing, VlessVpnTask.TunnelState state)
+        {
+            if (missing == TimeSpan.Zero) return TimeSpan.Zero;
+            if (TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp))
+            {
+                TimeSpan age = TunnelClient.AgeOf(state);
+                if (age < missing) missing = age;
+            }
+            return missing.Ticks < 1 ? TimeSpan.FromTicks(1) : missing;
+        }
+
         // Сколько адаптера нет — не меньше одного тика: ноль означает «адаптер есть», и
         // только что запущенный секундомер не должен с ним совпасть.
         private TimeSpan MissingFor()
@@ -291,11 +328,16 @@ namespace VlessApp
             return TimeSpan.FromTicks(Math.Max(1, _adapterMissing.Elapsed.Ticks));
         }
 
-        // Последний учтённый ответ — без нового вызова системы. null — ответа ещё не было.
-        private TimeSpan? CachedAdapterMissing()
+        // Последний учтённый ответ применительно к записи — без нового вызова системы. null —
+        // ответа нет, он старше AdapterAnswerFreshness или дан раньше, чем сделана запись:
+        // такой ответ ничего не говорит о нынешнем сеансе.
+        private TimeSpan? CachedAdapterMissing(VlessVpnTask.TunnelState state)
         {
             if (_lastAdapterUp == null) return null;
-            return _lastAdapterUp.Value ? TimeSpan.Zero : MissingFor();
+            DateTime now = DateTime.UtcNow;
+            if (now - _adapterAnswerAtUtc > AdapterAnswerFreshness) return null;
+            if (state != null && state.AtUtcTicks > 0 && _adapterAnswerAtUtc.Ticks < state.AtUtcTicks) return null;
+            return EffectiveMissing(_lastAdapterUp.Value ? TimeSpan.Zero : MissingFor(), state);
         }
 
         // Подтверждает ли адаптер запись «up» для экрана. Адаптер есть — да. Пропал недавно
@@ -320,7 +362,7 @@ namespace VlessApp
             var state = VlessVpnTask.TunnelContract.ReadState();
             if (!TunnelClient.IsSessionActive(lockState, state, TunnelClient.LockOwnerPid())) return true;
             if (!TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp)) return false;
-            TimeSpan? missing = CachedAdapterMissing();
+            TimeSpan? missing = CachedAdapterMissing(state);
             return missing != null && missing.Value >= TunnelClient.AdapterGrace;
         }
 
@@ -365,7 +407,7 @@ namespace VlessApp
 
             // Неизвестно, есть ли адаптер, — живой по записи сеанс показываем подключающимся:
             // «подключён» без подтверждения неправда, «отключён» — повод нажать и сорвать его.
-            TimeSpan? missing = await ObserveAdapterAsync();
+            TimeSpan? missing = await ObserveAdapterForAsync(state);
             bool adapter = missing == TimeSpan.Zero;
             var status = missing == null
                 ? (TunnelClient.IsSessionActive(lockState, state, owner)
@@ -566,11 +608,14 @@ namespace VlessApp
                 // Адаптер туннеля — подтверждение «up»: процесс, которому система погасила
                 // туннель без Disconnect, так и держит запись «up». Не ответило — оставляем
                 // прежнее состояние до следующего тика.
-                TimeSpan? missing = await ObserveAdapterAsync();
-                if (missing == null) return;
+                TimeSpan? rawMissing = await ObserveAdapterAsync();
+                if (rawMissing == null) return;
 
+                // Запись читаем ПОСЛЕ ответа и меряем пропажу относительно неё: ответ мог быть
+                // дан до того, как повторный набор системой поднял туннель и записал «up».
                 var state = VlessVpnTask.TunnelContract.ReadState();
                 long owner = TunnelClient.LockOwnerPid();
+                TimeSpan? missing = EffectiveMissing(rawMissing.Value, state);
                 var status = TunnelClient.StatusOf(lockState, state, owner, UpCountsAsConnected(missing.Value));
                 LogTunnelState(status + " — " + TunnelClient.Describe(lockState, state, owner) +
                                (missing.Value == TimeSpan.Zero ? ", адаптер есть"
@@ -892,9 +937,10 @@ namespace VlessApp
             // оставляем прежнее, опрос поправит.
             var lockState = TunnelClient.ProbePlugin();
             if (lockState == VlessVpnTask.LockState.Unknown) return;
-            TimeSpan? missing = CachedAdapterMissing();
+            var state = VlessVpnTask.TunnelContract.ReadState();
+            TimeSpan? missing = CachedAdapterMissing(state);
             if (missing == null) return;
-            _tunnelStatus = TunnelClient.StatusOf(lockState, VlessVpnTask.TunnelContract.ReadState(),
+            _tunnelStatus = TunnelClient.StatusOf(lockState, state,
                                                   TunnelClient.LockOwnerPid(), UpCountsAsConnected(missing.Value));
         }
 
@@ -944,7 +990,7 @@ namespace VlessApp
 
                 bool released = await TunnelClient.WaitSessionInactiveAsync(DisconnectWait, s =>
                                     ShowProgress($"Отключение... {s} с", $"ОТКЛЮЧЕНИЕ… {s} С"),
-                                    ObserveAdapterAsync)
+                                    ObserveAdapterForAsync)
                                 && await WaitReleasedByProfileStateAsync();
 
                 if (released)
@@ -1093,7 +1139,7 @@ namespace VlessApp
 
                 if (!await TunnelClient.WaitSessionInactiveAsync(PreviousSessionWait, s =>
                         ShowProgress($"Жду конца прежнего сеанса… {s} с", $"ЖДУ… {s} С"),
-                        ObserveAdapterAsync))
+                        ObserveAdapterForAsync))
                 {
                     if (!await AskOpenSettingsAnywayAsync())
                     {
@@ -1308,14 +1354,24 @@ namespace VlessApp
 
             if (!previous && TunnelClient.IsPhase(state, VlessVpnTask.TunnelContract.PhaseUp))
             {
-                TimeSpan? missing = await ObserveAdapterAsync();
+                ShowProgress("Проверяю туннель…", "ПРОВЕРКА…");
+                TimeSpan? missing = await ObserveAdapterForAsync(state);
                 if (missing == null)
                 {
                     // Проверка адаптера не ответила, а запись говорит «туннель поднят». Срывать
                     // его на догадке нельзя: раньше «не ответило» считалось «адаптера нет», и
-                    // нажатие могло отключить живой туннель.
+                    // нажатие могло отключить живой туннель. Строка состояния скрыта, поэтому
+                    // говорим диалогом — немое нажатие и заставляло жать по три раза.
                     AppLog.W("  запись «up», а проверка адаптера не ответила — живой туннель не трогаю (" + seen + ")");
-                    StatusText.Text = "Проверяю туннель… Нажмите ещё раз.";
+                    _tunnelStatus = VpnManagementConnectionStatus.Connecting;
+                    var busyDialog = new ContentDialog
+                    {
+                        Title = "Туннель занят",
+                        Content = "Система сейчас не отвечает, поднят ли туннель: похоже, он подключается " +
+                                  "или отключается. Подождите пару секунд и нажмите кнопку ещё раз."
+                    };
+                    SetDialogCloseButton(busyDialog, "ОК");
+                    await ShowFlowDialogAsync(busyDialog, "состояние туннеля не проверить");
                     return false;
                 }
                 if (missing.Value == TimeSpan.Zero)
