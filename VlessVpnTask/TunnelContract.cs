@@ -363,10 +363,22 @@ namespace VlessVpnTask
         // ===================== прочее =====================
 
         // Номер процесса — чтобы в журналах было видно, какой процесс что делал.
+        //
+        // Номер запоминается при первом удачном чтении. На телефоне ProcessDiagnosticInfo
+        // отвечает при старте процесса, а позже, из вызовов платформы, начинает падать: в
+        // журнале 9 октября [PROC] pid=3840 при старте, а уже «Активация #3 (pid 0)». Записи
+        // сеанса уходили с Pid=0, и запись умершего процесса нельзя было отличить от живой.
+        // Номер процесса за его жизнь не меняется, так что кэш верен всегда.
+        private static long _pid;
+
         public static long CurrentProcessId()
         {
-            try { return Windows.System.Diagnostics.ProcessDiagnosticInfo.GetForCurrentProcess().ProcessId; }
+            long pid = System.Threading.Interlocked.Read(ref _pid);
+            if (pid != 0) return pid;
+            try { pid = Windows.System.Diagnostics.ProcessDiagnosticInfo.GetForCurrentProcess().ProcessId; }
             catch { return 0; }
+            if (pid != 0) System.Threading.Interlocked.Exchange(ref _pid, pid);
+            return pid;
         }
     }
 }
