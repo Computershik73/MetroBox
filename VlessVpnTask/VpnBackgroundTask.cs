@@ -50,6 +50,7 @@ namespace VlessVpnTask
             // видеть процесс туннеля с самого его рождения. Повторные вызовы ничего не делают.
             HoldPluginLock();
             StartReaper();
+            StartAppGuard();
 
             // Подписку на Disconnected делаем один раз на процесс.
             lock (_gate)
@@ -133,6 +134,8 @@ namespace VlessVpnTask
         // Connect не выполняется, туннель не поднят, новых подключений с момента запроса не
         // было и последняя активация была больше 2 с назад. Иначе — запись в журнал и
         // ничего: кто поднимет новый сеанс, тот при его конце и попросит выход снова.
+        // Выход по просьбе сторожа приложения в силе, только пока приложения нет: если за
+        // время ожидания его открыли, процесс остаётся.
         //
         // Порядок выхода проверен на телефоне в 1.4.0.2 и не меняется: запись в журнал,
         // затем Complete() ВСЕХ отсрочек, затем CoreApplication.Exit(). Complete() — это
@@ -151,13 +154,22 @@ namespace VlessVpnTask
         private static bool _exitStarted;     // решение выйти принято, назад дороги нет
         private static string _exitReason;
         private static int _exitGeneration;   // номер подключения в момент запроса
+        private static int _exitGuardStreak;  // >0: выход просил сторож приложения, и это его такой выход подряд
 
         internal static void RequestExit(string reason)
+        {
+            ArmExit(reason, 0);
+        }
+
+        // Последний запрос переписывает прежний целиком: выход, о котором после сторожа
+        // попросил кто-то ещё, от приложения уже не зависит.
+        private static void ArmExit(string reason, int guardStreak)
         {
             lock (_gate)
             {
                 if (_exitStarted) return;
                 _exitReason = reason;
+                _exitGuardStreak = guardStreak;
                 _exitGeneration = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration);
                 _exitPending = true;
                 try
@@ -182,6 +194,11 @@ namespace VlessVpnTask
             string reason;
             string why = null;
             int recheckMs = 0;
+            int guardStreak = 0;
+
+            // До замка: это открытие файла, а нужно оно только выходу по просьбе сторожа.
+            bool appBack = System.Threading.Volatile.Read(ref _exitGuardStreak) > 0
+                           && TunnelContract.ProbeLock(TunnelContract.AppLockName) == LockState.Held;
 
             lock (_gate)
             {
@@ -203,6 +220,8 @@ namespace VlessVpnTask
                     why = "плагин ждёт, пока система отключит профиль";
                 else if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration) != _exitGeneration)
                     why = "после запроса пришло новое подключение";
+                else if (_exitGuardStreak > 0 && appBack)
+                    why = "приложение снова отвечает";
                 else if (sinceActivationMs < ActivationQuietMs)
                 {
                     // Система только что подняла нас новым событием; его Connect, возможно,
@@ -225,6 +244,7 @@ namespace VlessVpnTask
                 else
                 {
                     _exitStarted = true;
+                    guardStreak = _exitGuardStreak;
                 }
             }
 
@@ -234,6 +254,10 @@ namespace VlessVpnTask
                                   + (recheckMs > 0 ? $" Проверю снова через {recheckMs} мс." : ""));
                 return;
             }
+
+            // Отметка для следующего процесса — в самый момент выхода, а не при просьбе:
+            // просьбу могли отложить, и отметка осталась бы от выхода, которого не было.
+            if (guardStreak > 0) TunnelContract.MarkGuardExit(guardStreak);
 
             try { FileLog.Important($"[BG TASK] TearDown: отпускаю задачу и выхожу ({reason})."); } catch { }
 
@@ -288,6 +312,153 @@ namespace VlessVpnTask
             }
 
             RequestExit("простой");
+        }
+
+        // ===================== сторож приложения =====================
+        //
+        // Процесс туннеля не живёт без приложения. Раз в пять секунд смотрим на app.alive —
+        // замок, который приложение держит всю свою жизнь, — и если он свободен
+        // AppGuardGraceMs подряд, уходим: поднятый туннель завершаем через систему, как при
+        // закрытии приложения, а процесс без туннеля просто выходит.
+        //
+        // «Ответ» приложения — именно замок, а не обмен сообщениями. Свёрнутое приложение
+        // W10M замораживает: отвечать оно не может, а замок держит. С настоящим опросом
+        // туннель гас бы через полминуты после перехода в браузер.
+        //
+        // До сторожа без приложения оставались жить:
+        //  - процесс, поднятый системой без подключения (она делает это после каждого
+        //    сеанса): сборщик простоя начинает работать только после первого Connect, и
+        //    такой процесс висел часами — 13 октября девять часов подряд;
+        //  - туннель, при котором приложения не было с самого начала (подняли из настроек
+        //    системы; приложение выгрузили, пока туннель поднимался): наблюдение в плагине
+        //    взводится, только увидев приложение живым.
+        // Закрытие приложения при поднятом туннеле по-прежнему ловит наблюдение в плагине,
+        // за 2 с; сторож — общая страховка с отсрочкой, за которую перезапущенное
+        // приложение успевает вернуться.
+        //
+        // Система сама поднимает процесс заново, обычно через доли секунды после его
+        // смерти: с 9 по 14 октября — после каждого из четырёх процессов, в которых был
+        // сеанс. Если она делает так и после выхода сторожа, выходить снова и снова незачем
+        // и вредно: каждый выход — окно, в которое подключение попадёт в умирающий процесс.
+        // Поэтому свой выход сторож отмечает в настройках, а процесс, поднятый не позже чем
+        // через AppGuardRespawnWindow после такой отметки, продолжает счёт выходов подряд.
+        // После AppGuardRespawnLimit процесс без туннеля сторож больше не гасит — пока не
+        // появится приложение или подключение. Туннель без приложения он завершает всегда.
+
+        private const int AppGuardPeriodMs = 5000;
+        private const int AppGuardGraceMs = 30000;
+        private const int AppGuardRefireMs = 15000;
+        private const int AppGuardRespawnLimit = 2;
+        private static readonly TimeSpan AppGuardRespawnWindow = TimeSpan.FromSeconds(10);
+
+        private static System.Threading.Timer _appGuard;
+        private static int _appGuardBusy;
+
+        // Дальше — только из тика сторожа (и из StartAppGuard до первого тика).
+        private static readonly Stopwatch _noApp = new Stopwatch();            // сколько подряд приложения нет
+        private static readonly Stopwatch _sinceGuardActed = new Stopwatch();  // чтобы не повторять просьбу каждый тик
+        private static LockState _guardLastSeen = LockState.Unknown;
+        private static int _guardStreak;     // выходов сторожа подряд перед этим процессом
+        private static bool _guardGaveUp;
+
+        private static void StartAppGuard()
+        {
+            lock (_gate)
+            {
+                if (_appGuard != null) return;
+
+                long agoMs;
+                _guardStreak = TunnelContract.ReadGuardExitStreak(AppGuardRespawnWindow, out agoMs);
+                if (_guardStreak > 0)
+                    FileLog.Important($"[APP GUARD] Система подняла процесс через {agoMs} мс после выхода сторожа (выходов подряд: {_guardStreak}).");
+
+                try { _appGuard = new System.Threading.Timer(_ => AppGuardTick(), null, 0, AppGuardPeriodMs); }
+                catch (Exception ex) { FileLog.Important($"[APP GUARD] Не удалось завести сторожа: {ex.Message}"); }
+            }
+        }
+
+        private static void AppGuardTick()
+        {
+            if (System.Threading.Interlocked.Exchange(ref _appGuardBusy, 1) == 1) return;
+            try
+            {
+                // Подключение в этом процессе — настоящее событие: подъёмы вхолостую кончились.
+                if (_guardStreak != 0 && System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration) != 0)
+                    ResetGuardStreak();
+
+                var app = TunnelContract.ProbeLock(TunnelContract.AppLockName);
+                if (app != LockState.Free)
+                {
+                    // Held — приложение на месте. Unknown — проверить не удалось: по нему
+                    // ничего не решаем, а «приложения нет» считаем заново.
+                    _noApp.Reset();
+                    if (app == LockState.Held)
+                    {
+                        if (_guardLastSeen != LockState.Held) FileLog.Important("[APP GUARD] Приложение отвечает.");
+                        _guardLastSeen = LockState.Held;
+                        ResetGuardStreak();
+                    }
+                    return;
+                }
+
+                if (_guardLastSeen != LockState.Free)
+                {
+                    _guardLastSeen = LockState.Free;
+                    FileLog.Important($"[APP GUARD] Приложение не отвечает — жду его {AppGuardGraceMs / 1000} с.");
+                }
+                if (!_noApp.IsRunning) _noApp.Start();
+
+                long ms = _noApp.ElapsedMilliseconds;
+                if (ms < AppGuardGraceMs) return;
+                if (_sinceGuardActed.IsRunning && _sinceGuardActed.ElapsedMilliseconds < AppGuardRefireMs) return;
+
+                // Connect на стеке — его исход разберёт следующий тик.
+                if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectInFlight) > 0) return;
+
+                if (_plugin.IsConnected)
+                {
+                    if (_plugin.EndingSession) return;
+                    _sinceGuardActed.Restart();
+                    FileLog.Important($"[APP GUARD] Туннель поднят, а приложение не отвечает уже {ms / 1000} с — прошу систему отключить профиль.");
+                    try { _plugin.EndSessionFromPlugin("приложение не отвечает", true); }
+                    catch (Exception ex) { FileLog.Important($"[APP GUARD] Завершить сеанс не удалось: {ex.Message}"); }
+                    return;
+                }
+
+                lock (_gate)
+                {
+                    // Выход уже назначен кем-то ещё — его правило разберётся само.
+                    if (_exitStarted || _exitPending) return;
+                }
+
+                if (_guardStreak >= AppGuardRespawnLimit)
+                {
+                    if (!_guardGaveUp)
+                    {
+                        _guardGaveUp = true;
+                        FileLog.Important($"[APP GUARD] Приложение не отвечает уже {ms / 1000} с, но система каждый раз поднимает процесс сразу после выхода (подряд: {_guardStreak}) — больше не выхожу, жду приложение или подключение.");
+                    }
+                    return;
+                }
+
+                _sinceGuardActed.Restart();
+                FileLog.Important($"[APP GUARD] Приложение не отвечает уже {ms / 1000} с, туннеля нет — выхожу.");
+                ArmExit("приложение не отвечает", _guardStreak + 1);
+            }
+            catch (Exception ex)
+            {
+                try { FileLog.Important($"[APP GUARD] Сбой проверки: {ex.Message}"); } catch { }
+            }
+            finally
+            {
+                System.Threading.Volatile.Write(ref _appGuardBusy, 0);
+            }
+        }
+
+        private static void ResetGuardStreak()
+        {
+            _guardStreak = 0;
+            _guardGaveUp = false;
         }
 
         // ===================== plugin.alive: процесс туннеля жив =====================

@@ -65,6 +65,8 @@ namespace VlessVpnTask
         private const string EndRequestedAtKey = "s_EndRequestedAt";
         private const string LockPidKey = "s_LockPid";
         private const string LockAtKey = "s_LockAt";
+        private const string GuardExitAtKey = "s_GuardExitAt";
+        private const string GuardExitsKey = "s_GuardExits";
         private const string IpCacheKey = "v_IpCache";
 
         // Кэш адреса до 1.4.0.5: один адрес на всех и имя, для которого он разрешён.
@@ -291,6 +293,41 @@ namespace VlessVpnTask
         public static long ReadEndRequestedAtTicks()
         {
             try { return (Settings[EndRequestedAtKey] as long?) ?? 0; } catch { return 0; }
+        }
+
+        // ===================== выход сторожа приложения (пишет плагин) =====================
+
+        // Процесс туннеля выходит, потому что приложения нет (см. «сторож приложения» в
+        // VpnBackgroundTask). streak — который это такой выход подряд. По этой записи
+        // следующий процесс узнаёт, что система подняла его сразу после выхода сторожа.
+        internal static void MarkGuardExit(int streak)
+        {
+            try
+            {
+                Settings[GuardExitsKey] = streak;
+                Settings[GuardExitAtKey] = DateTime.UtcNow.Ticks;
+            }
+            catch { }
+        }
+
+        // Сколько выходов сторожа подряд было перед этим процессом — если последний из них
+        // случился не раньше window назад, иначе 0. agoMs — сколько с него прошло.
+        //
+        // Сравниваются часы двух процессов туннеля, разнесённых на доли секунды. Шаг часов
+        // в этот миг даст одну ошибку в счёте: лишний выход или один пропущенный.
+        internal static int ReadGuardExitStreak(TimeSpan window, out long agoMs)
+        {
+            agoMs = -1;
+            try
+            {
+                long at = (Settings[GuardExitAtKey] as long?) ?? 0;
+                if (at <= 0) return 0;
+                double ms = (DateTime.UtcNow - new DateTime(at, DateTimeKind.Utc)).TotalMilliseconds;
+                if (ms < 0 || ms > window.TotalMilliseconds) return 0;
+                agoMs = (long)ms;
+                return (Settings[GuardExitsKey] as int?) ?? 0;
+            }
+            catch { return 0; }
         }
 
         // ===================== адреса серверов по имени хоста =====================
