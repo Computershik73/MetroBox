@@ -122,6 +122,16 @@ namespace VlessApp
             }
         }
 
+        // Перед уходом в настройки VPN: там приложение заморозят, и повторы встанут вместе
+        // с ним. Без замка сторож процесса туннеля через полминуты погасит туннель, который
+        // пользователь только что поднял: приложения для него нет.
+        internal static async Task<bool> WaitAliveLockAsync(int maxMs)
+        {
+            for (int waited = 0; _aliveLock == null && waited < maxMs; waited += 100)
+                await Task.Delay(100);
+            return _aliveLock != null;
+        }
+
         protected override void OnLaunched(LaunchActivatedEventArgs e)
         {
             // Журнал начинается заново на каждый запуск: его отправляют целиком,
