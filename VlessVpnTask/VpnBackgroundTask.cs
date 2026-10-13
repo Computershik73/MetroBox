@@ -24,6 +24,7 @@ namespace VlessVpnTask
         {
             public int Number;
             public BackgroundTaskDeferral Deferral;
+            public int GenAtStart;  // номер подключения на момент активации
             public bool Released;   // отсрочка завершена; только под _gate
         }
 
@@ -45,7 +46,12 @@ namespace VlessVpnTask
             // Deferral берём на КАЖДУЮ активацию и держим до выхода процесса — если только
             // система не отменит саму эту активацию (см. OnCanceled).
             int n = System.Threading.Interlocked.Increment(ref _activations);
-            var activation = new Activation { Number = n, Deferral = taskInstance.GetDeferral() };
+            var activation = new Activation
+            {
+                Number = n,
+                Deferral = taskInstance.GetDeferral(),
+                GenAtStart = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration),
+            };
             lock (_gate) _held.Add(activation);
             taskInstance.Canceled += (sender, reason) => OnCanceled(activation, reason);
 
@@ -107,13 +113,55 @@ namespace VlessVpnTask
                 FileLog.Important($"[BG TASK ERROR] ProcessEventAsync кинул исключение: {ex.Message}");
                 RequestExit("ошибка ProcessEventAsync");
             }
+
+            Task.Delay(IdleActivationMs).ContinueWith(_ => ReleaseIfIdle(activation));
+        }
+
+        // ===================== активация без подключения =====================
+        //
+        // Connect приходит через 16–94 мс после своей активации, Disconnect — в ту же
+        // миллисекунду. Активация, за которой при поднятом туннеле не последовало ни того,
+        // ни другого, туннелю ничего не даёт, но её отсрочка числится за работающей задачей,
+        // и через 25 с система отменяет её с причиной ExecutionTimeExceeded (14 октября в
+        // 01:03 — после этого процесс исчез меньше чем за секунду). Не доводим до этого:
+        // через IdleActivationMs завершаем такую отсрочку сами. Процесс при этом держат
+        // активации самого сеанса, поэтому отпускаем, только если удерживаются и другие.
+        //
+        // Без туннеля ничего не меняем: активации, с которыми система поднимает процесс
+        // вхолостую, она не отменяет часами, а держится такой процесс только на них.
+        private const int IdleActivationMs = 10000;
+
+        private static void ReleaseIfIdle(Activation activation)
+        {
+            try
+            {
+                int others;
+                lock (_gate)
+                {
+                    if (activation.Released || _exitStarted) return;
+                    others = _held.Count - 1;
+                }
+                if (others <= 0) return;
+
+                // После активации начался Connect — возможно, её собственный: такую держим.
+                if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration) != activation.GenAtStart) return;
+                if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectInFlight) > 0) return;
+                if (!_plugin.IsConnected || _plugin.SessionEnded) return;
+
+                Release(activation);
+                FileLog.Important($"[BG TASK] Активация #{activation.Number} за {IdleActivationMs / 1000} с не принесла ни подключения, ни отключения — её отсрочку завершил. Туннель держат остальные активации ({others}).");
+            }
+            catch (Exception ex)
+            {
+                try { FileLog.Important($"[BG TASK] Не удалось отпустить активацию #{activation.Number}: {ex.Message}"); } catch { }
+            }
         }
 
         // Система отменяет не процесс, а одну активацию, и причины бывают двух родов.
         // Terminating, LoggingOff, ServicingUpdate, Uninstall — процессу конец (обновление
         // пакета, выключение телефона): отмена приходит каждой активации, и туннель надо
         // закрыть штатно. Остальные — претензия к самой активации. 14 октября активация без
-        // Connect и Disconnect, пришедшая на пятом часу работы туннеля, через 25 с была
+        // Connect и Disconnect, пришедшая на шестом часу работы туннеля, через 25 с была
         // отменена с причиной ExecutionTimeExceeded; прежний обработчик на любую отмену
         // останавливал канал, и рабочий туннель гас из-за активации, которая его не
         // держала. Теперь такой активации завершаем её собственную отсрочку (у отменённой
