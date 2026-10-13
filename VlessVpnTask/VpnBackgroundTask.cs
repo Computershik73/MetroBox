@@ -162,12 +162,15 @@ namespace VlessVpnTask
         }
 
         // Последний запрос переписывает прежний целиком: выход, о котором после сторожа
-        // попросил кто-то ещё, от приложения уже не зависит.
-        private static void ArmExit(string reason, int guardStreak)
+        // попросил кто-то ещё, от приложения уже не зависит. Сам сторож чужой запрос не
+        // переписывает — иначе тот выход стал бы зависеть от приложения. false — выход не
+        // назначен.
+        private static bool ArmExit(string reason, int guardStreak)
         {
             lock (_gate)
             {
-                if (_exitStarted) return;
+                if (_exitStarted) return false;
+                if (guardStreak > 0 && _exitPending) return false;
                 _exitReason = reason;
                 _exitGuardStreak = guardStreak;
                 _exitGeneration = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration);
@@ -183,10 +186,11 @@ namespace VlessVpnTask
                 {
                     _exitPending = false;
                     FileLog.Important($"[BG TASK] Не удалось завести таймер выхода: {ex.Message}");
-                    return;
+                    return false;
                 }
             }
             FileLog.Important($"[BG TASK] Запрошен выход ({reason}) — решу через {ExitDelayMs} мс.");
+            return true;
         }
 
         private static void OnExitTimer()
@@ -195,10 +199,14 @@ namespace VlessVpnTask
             string why = null;
             int recheckMs = 0;
             int guardStreak = 0;
+            bool guardDropped = false;
 
             // До замка: это открытие файла, а нужно оно только выходу по просьбе сторожа.
-            bool appBack = System.Threading.Volatile.Read(ref _exitGuardStreak) > 0
-                           && TunnelContract.ProbeLock(TunnelContract.AppLockName) == LockState.Held;
+            // Такой выход в силе, только если приложения точно нет: «проверить не удалось»
+            // сторож и сам за отсутствие не считает.
+            LockState app = System.Threading.Volatile.Read(ref _exitGuardStreak) > 0
+                ? TunnelContract.ProbeLock(TunnelContract.AppLockName)
+                : LockState.Free;
 
             lock (_gate)
             {
@@ -220,8 +228,11 @@ namespace VlessVpnTask
                     why = "плагин ждёт, пока система отключит профиль";
                 else if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration) != _exitGeneration)
                     why = "после запроса пришло новое подключение";
-                else if (_exitGuardStreak > 0 && appBack)
-                    why = "приложение снова отвечает";
+                else if (_exitGuardStreak > 0 && app != LockState.Free)
+                {
+                    why = app == LockState.Held ? "приложение снова отвечает" : "приложение проверить не удалось";
+                    guardDropped = true;
+                }
                 else if (sinceActivationMs < ActivationQuietMs)
                 {
                     // Система только что подняла нас новым событием; его Connect, возможно,
@@ -250,6 +261,10 @@ namespace VlessVpnTask
 
             if (why != null)
             {
+                // Сторож должен узнать, что его просьбу сняли: приложение могло появиться и
+                // исчезнуть между его тиками, и счёт «приложения нет» шёл бы дальше.
+                if (guardDropped) System.Threading.Interlocked.Exchange(ref _guardExitDropped, 1);
+
                 FileLog.Important($"[BG TASK] выход отложен: {why} ({reason})."
                                   + (recheckMs > 0 ? $" Проверю снова через {recheckMs} мс." : ""));
                 return;
@@ -340,19 +355,21 @@ namespace VlessVpnTask
         // смерти: с 9 по 14 октября — после каждого из четырёх процессов, в которых был
         // сеанс. Если она делает так и после выхода сторожа, выходить снова и снова незачем
         // и вредно: каждый выход — окно, в которое подключение попадёт в умирающий процесс.
-        // Поэтому свой выход сторож отмечает в настройках, а процесс, поднятый не позже чем
-        // через AppGuardRespawnWindow после такой отметки, продолжает счёт выходов подряд.
-        // После AppGuardRespawnLimit процесс без туннеля сторож больше не гасит — пока не
-        // появится приложение или подключение. Туннель без приложения он завершает всегда.
+        // Поэтому свой выход сторож отмечает в настройках, и следующий процесс продолжает
+        // счёт выходов подряд. Обнуляют счёт только настоящие события: появилось приложение
+        // или пришло подключение. После AppGuardRespawnLimit выходов подряд процесс без
+        // туннеля сторож больше не гасит — до такого события. Срока давности у счёта нет:
+        // поднимай система процесс не сразу, а через минуту, круг «выход — подъём» был бы
+        // тем же самым. Туннель без приложения сторож завершает всегда.
 
         private const int AppGuardPeriodMs = 5000;
         private const int AppGuardGraceMs = 30000;
         private const int AppGuardRefireMs = 15000;
         private const int AppGuardRespawnLimit = 2;
-        private static readonly TimeSpan AppGuardRespawnWindow = TimeSpan.FromSeconds(10);
 
         private static System.Threading.Timer _appGuard;
         private static int _appGuardBusy;
+        private static int _guardExitDropped;   // 0/1: правило выхода сняло просьбу сторожа
 
         // Дальше — только из тика сторожа (и из StartAppGuard до первого тика).
         private static readonly Stopwatch _noApp = new Stopwatch();            // сколько подряд приложения нет
@@ -360,6 +377,7 @@ namespace VlessVpnTask
         private static LockState _guardLastSeen = LockState.Unknown;
         private static int _guardStreak;     // выходов сторожа подряд перед этим процессом
         private static bool _guardGaveUp;
+        private static bool _guardMarkCleared;
         private static int _guardSeenGen;    // подключение, которое сторож уже учёл
 
         private static void StartAppGuard()
@@ -369,9 +387,9 @@ namespace VlessVpnTask
                 if (_appGuard != null) return;
 
                 long agoMs;
-                _guardStreak = TunnelContract.ReadGuardExitStreak(AppGuardRespawnWindow, out agoMs);
+                _guardStreak = TunnelContract.ReadGuardExitStreak(out agoMs);
                 if (_guardStreak > 0)
-                    FileLog.Important($"[APP GUARD] Система подняла процесс через {agoMs} мс после выхода сторожа (выходов подряд: {_guardStreak}).");
+                    FileLog.Important($"[APP GUARD] Перед этим процессом сторож выходил подряд {_guardStreak} раз(а), последний — {agoMs} мс назад.");
 
                 try { _appGuard = new System.Threading.Timer(_ => AppGuardTick(), null, 0, AppGuardPeriodMs); }
                 catch (Exception ex) { FileLog.Important($"[APP GUARD] Не удалось завести сторожа: {ex.Message}"); }
@@ -396,6 +414,9 @@ namespace VlessVpnTask
                     _guardSeenGen = gen;
                     ResetGuardStreak();
                 }
+
+                // Правило выхода сняло просьбу сторожа: приложение было на месте.
+                if (System.Threading.Interlocked.Exchange(ref _guardExitDropped, 0) == 1) _noApp.Reset();
 
                 var app = TunnelContract.ProbeLock(TunnelContract.AppLockName);
                 if (app != LockState.Free)
@@ -447,14 +468,14 @@ namespace VlessVpnTask
                     if (!_guardGaveUp)
                     {
                         _guardGaveUp = true;
-                        FileLog.Important($"[APP GUARD] Приложение не отвечает уже {ms / 1000} с, но система каждый раз поднимает процесс сразу после выхода (подряд: {_guardStreak}) — больше не выхожу, жду приложение или подключение.");
+                        FileLog.Important($"[APP GUARD] Приложение не отвечает уже {ms / 1000} с, но система поднимает процесс после каждого выхода сторожа (подряд: {_guardStreak}) — больше не выхожу, жду приложение или подключение.");
                     }
                     return;
                 }
 
+                if (!ArmExit("приложение не отвечает", _guardStreak + 1)) return;
                 _sinceGuardActed.Restart();
-                FileLog.Important($"[APP GUARD] Приложение не отвечает уже {ms / 1000} с, туннеля нет — выхожу.");
-                ArmExit("приложение не отвечает", _guardStreak + 1);
+                FileLog.Important($"[APP GUARD] Приложение не отвечает уже {ms / 1000} с, туннеля нет — попросил выход.");
             }
             catch (Exception ex)
             {
@@ -466,10 +487,15 @@ namespace VlessVpnTask
             }
         }
 
+        // Настоящее событие — приложение или подключение. Отметку в настройках снимаем один
+        // раз на процесс: снова её может записать только выход этого же процесса.
         private static void ResetGuardStreak()
         {
             _guardStreak = 0;
             _guardGaveUp = false;
+            if (_guardMarkCleared) return;
+            _guardMarkCleared = true;
+            TunnelContract.ClearGuardExits();
         }
 
         // ===================== plugin.alive: процесс туннеля жив =====================

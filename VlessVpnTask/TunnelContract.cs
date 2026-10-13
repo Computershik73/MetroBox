@@ -298,8 +298,8 @@ namespace VlessVpnTask
         // ===================== выход сторожа приложения (пишет плагин) =====================
 
         // Процесс туннеля выходит, потому что приложения нет (см. «сторож приложения» в
-        // VpnBackgroundTask). streak — который это такой выход подряд. По этой записи
-        // следующий процесс узнаёт, что система подняла его сразу после выхода сторожа.
+        // VpnBackgroundTask). streak — который это такой выход подряд, то есть без
+        // приложения и без подключения между ними. Следующий процесс продолжает этот счёт.
         internal static void MarkGuardExit(int streak)
         {
             try
@@ -310,24 +310,30 @@ namespace VlessVpnTask
             catch { }
         }
 
-        // Сколько выходов сторожа подряд было перед этим процессом — если последний из них
-        // случился не раньше window назад, иначе 0. agoMs — сколько с него прошло.
-        //
-        // Сравниваются часы двух процессов туннеля, разнесённых на доли секунды. Шаг часов
-        // в этот миг даст одну ошибку в счёте: лишний выход или один пропущенный.
-        internal static int ReadGuardExitStreak(TimeSpan window, out long agoMs)
+        // Сколько выходов сторожа подряд было перед этим процессом. agoMs — сколько прошло
+        // с последнего, по часам; только для журнала, решений по нему не принимаем.
+        internal static int ReadGuardExitStreak(out long agoMs)
         {
             agoMs = -1;
             try
             {
+                int streak = (Settings[GuardExitsKey] as int?) ?? 0;
                 long at = (Settings[GuardExitAtKey] as long?) ?? 0;
-                if (at <= 0) return 0;
-                double ms = (DateTime.UtcNow - new DateTime(at, DateTimeKind.Utc)).TotalMilliseconds;
-                if (ms < 0 || ms > window.TotalMilliseconds) return 0;
-                agoMs = (long)ms;
-                return (Settings[GuardExitsKey] as int?) ?? 0;
+                if (at > 0) agoMs = (long)(DateTime.UtcNow - new DateTime(at, DateTimeKind.Utc)).TotalMilliseconds;
+                return streak > 0 ? streak : 0;
             }
             catch { return 0; }
+        }
+
+        // Счёт кончился: появилось приложение или пришло подключение.
+        internal static void ClearGuardExits()
+        {
+            try
+            {
+                Settings.Remove(GuardExitsKey);
+                Settings.Remove(GuardExitAtKey);
+            }
+            catch { }
         }
 
         // ===================== адреса серверов по имени хоста =====================
