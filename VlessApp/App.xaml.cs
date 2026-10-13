@@ -135,8 +135,14 @@ namespace VlessApp
             {
                 Window.Current.VisibilityChanged += (s, e) => Life("Window.VisibilityChanged visible=" + e.Visible);
                 Window.Current.Closed += (s, e) => SayClosing("Window.Closed");
-                ApplicationView.GetForCurrentView().Consolidated +=
-                    (s, e) => SayClosing("View.Consolidated (user=" + e.IsUserInitiated + ")");
+
+                // Consolidated бывает и не по воле пользователя; гасить туннель по такому
+                // событию нельзя, но в журнал оно попадает.
+                ApplicationView.GetForCurrentView().Consolidated += (s, e) =>
+                {
+                    if (e.IsUserInitiated) SayClosing("View.Consolidated (пользователь)");
+                    else Life("View.Consolidated (не пользователь) — туннелю не сообщаю");
+                };
             }
             catch (Exception ex) { Life("подписка на события окна не удалась: " + ex.Message); }
         }

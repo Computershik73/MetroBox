@@ -243,7 +243,11 @@ namespace VlessVpnTask
                             }
                             else
                             {
+                                // Запись — под тем же замком, что и обнуление в
+                                // ResetIdleReleases: иначе запоздавшая запись легла бы поверх
+                                // нуля, и следующий процесс начал бы счёт не с начала.
                                 idleCount = ++_idleReleases;
+                                TunnelContract.WriteIdleReleases(idleCount);
                             }
                         }
 
@@ -256,8 +260,6 @@ namespace VlessVpnTask
                         }
                     }
                 }
-
-                if (idleCount >= 0) TunnelContract.WriteIdleReleases(idleCount);
 
                 if (released)
                 {
@@ -295,8 +297,8 @@ namespace VlessVpnTask
                 _idleLimitLogged = false;
                 if (_idleReleases == 0) return;
                 _idleReleases = 0;
+                TunnelContract.WriteIdleReleases(0);
             }
-            TunnelContract.WriteIdleReleases(0);
         }
 
         // ===================== отмена задачи системой =====================
@@ -306,10 +308,13 @@ namespace VlessVpnTask
         // выключение телефона): отмена приходит каждой активации, и туннель надо закрыть
         // штатно. С остальными причинами прежний обработчик поступал так же — и 14 октября
         // погасил рабочий туннель из-за активации, которая его не держала. Теперь туннель
-        // закрываем, только если отменили активацию, на которой держится нынешний сеанс
-        // (её подключение идёт сейчас, или она последняя из удерживаемых): система от него
-        // отказалась, и закрыть штатно лучше, чем ждать, пока процесс снимут. Любой другой
-        // активации просто завершаем её отсрочку — у отменённой задачи на это пять секунд.
+        // закрываем, только если отменили активацию, на которой держится нынешний сеанс:
+        // она единственная из удерживаемых принесла идущее подключение, или вообще последняя
+        // удерживаемая. Система от сеанса отказалась, и закрыть его штатно лучше, чем ждать,
+        // пока процесс снимут. Если подключение записано ещё за одной удерживаемой активацией
+        // (в секунду перед Connect их могло прийти несколько), сеанс держит она, и отменённой
+        // просто завершаем отсрочку — как и любой другой. У отменённой задачи на это пять
+        // секунд, поэтому её отсрочку завершаем сразу и на пути с закрытием туннеля.
         // Решение и снятие — одним шагом под замком: две отмены разом иначе обе увидели бы
         // «есть ещё одна» и оставили бы поднятый туннель без единой отсрочки.
         private static void OnCanceled(Activation a, BackgroundTaskCancellationReason reason)
@@ -327,10 +332,16 @@ namespace VlessVpnTask
             lock (_gate)
             {
                 wasReleased = a.Released;
-                carriesSession = sessionLive && !wasReleased
-                                 && ((gen != 0 && a.ConnectGen == gen) || _held.Count <= 1);
 
-                if (!processEnds && !carriesSession && !wasReleased)
+                bool owns = gen != 0 && a.ConnectGen == gen;
+                bool otherOwner = false;
+                foreach (var b in _held)
+                    if (!ReferenceEquals(b, a) && gen != 0 && b.ConnectGen == gen) { otherOwner = true; break; }
+
+                carriesSession = sessionLive && !wasReleased
+                                 && ((owns && !otherOwner) || _held.Count <= 1);
+
+                if (!wasReleased)
                 {
                     a.Released = true;
                     _held.Remove(a);
@@ -359,6 +370,14 @@ namespace VlessVpnTask
             {
                 try { _plugin.Disconnect(_plugin.CurrentChannel); }
                 catch (Exception ex) { FileLog.Important($"[BG TASK] Disconnect при отмене не удался: {ex.Message}"); }
+            }
+
+            // Отсрочку отменённой активации — сразу, после Disconnect: правило отпускания
+            // может отказать (на остановку канала система отвечает новым набором), а держать
+            // отменённую задачу дольше пяти секунд нельзя.
+            if (releasedNow)
+            {
+                try { a.Deferral.Complete(); } catch { }
             }
             RequestRelease("отмена системой");
         }

@@ -308,9 +308,14 @@ namespace VlessVpnTask
             catch { }
         }
 
-        public static long ReadAppClosingSeq()
+        // Сбой чтения отличим от отсутствия ключа — по той же причине, что и у
+        // TryReadAbortSeq: ноль вместо настоящего номера выглядел бы как перемена, и плагин
+        // погасил бы туннель, который никто не закрывал.
+        internal static bool TryReadAppClosingSeq(out long seq)
         {
-            try { return (Settings[AppClosingSeqKey] as long?) ?? 0; } catch { return 0; }
+            seq = 0;
+            try { seq = (Settings[AppClosingSeqKey] as long?) ?? 0; return true; }
+            catch { return false; }
         }
 
         // ===================== активации без подключения (пишет плагин) =====================

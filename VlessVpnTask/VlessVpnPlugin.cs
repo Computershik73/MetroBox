@@ -1731,7 +1731,8 @@ namespace VlessVpnTask
         private volatile bool _appWatchFirstTick;   // следующий тик — первый после запуска наблюдения
 
         // Номер «приложение закрывают» на начало сеанса (см. TunnelContract.MarkAppClosing).
-        private long _appClosingBaseline;
+        // -1 — в начале сеанса не прочитался: точкой отсчёта станет первое удачное чтение.
+        private long _appClosingBaseline = -1;
 
         // В начале Connect. Холодный старт начинает наблюдение с чистого листа; взвод будет
         // только после подъёма. Что видно о приложении сейчас, пишем в журнал: по нему
@@ -1741,7 +1742,8 @@ namespace VlessVpnTask
             if (!restartOverLiveTun)
             {
                 _appSeenAlive = false;
-                _appClosingBaseline = TunnelContract.ReadAppClosingSeq();
+                long closingNow;
+                _appClosingBaseline = TunnelContract.TryReadAppClosingSeq(out closingNow) ? closingNow : -1;
             }
             var app = TunnelContract.ProbeLock(TunnelContract.AppLockName);
             string seen = app == LockState.Held ? "открыто" : app == LockState.Free ? "не запущено" : "не видно";
@@ -1777,8 +1779,11 @@ namespace VlessVpnTask
             {
                 // Приложение само сказало, что его закрывают. Замок при этом может оставаться
                 // занятым: процесс закрытого приложения система снимает не сразу.
-                long closing = TunnelContract.ReadAppClosingSeq();
-                if (closing != _appClosingBaseline)
+                // Сигнал — только рост номера; несчитавшийся номер пропускаем.
+                long closing;
+                bool closingRead = TunnelContract.TryReadAppClosingSeq(out closing);
+                if (closingRead && _appClosingBaseline < 0) _appClosingBaseline = closing;
+                if (closingRead && closing > _appClosingBaseline)
                 {
                     _appClosingBaseline = closing;
                     FileLog.Important("[APP WATCH] Приложение сообщило, что его окно закрыли, — прошу систему отключить профиль");
