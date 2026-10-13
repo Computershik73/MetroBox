@@ -16,11 +16,18 @@ namespace VlessVpnTask
         private static readonly object _gate = new object();
         private static bool _wired;
 
-        // Отсрочки ВСЕХ активаций процесса. Раньше была одна статическая переменная, и
-        // каждая новая активация затирала прежнюю отсрочку: та так и оставалась
-        // незавершённой, а при выходе завершалась только последняя. Теперь при выходе
-        // завершаются все. Доступ только под _gate.
-        private static readonly List<BackgroundTaskDeferral> _deferrals = new List<BackgroundTaskDeferral>();
+        // Активации процесса, чьи отсрочки ещё удерживаются. Раньше была одна статическая
+        // переменная, и каждая новая активация затирала прежнюю отсрочку: та так и
+        // оставалась незавершённой, а при выходе завершалась только последняя. Теперь при
+        // выходе завершаются все. Доступ только под _gate.
+        private sealed class Activation
+        {
+            public int Number;
+            public BackgroundTaskDeferral Deferral;
+            public bool Released;   // отсрочка завершена; только под _gate
+        }
+
+        private static readonly List<Activation> _held = new List<Activation>();
         private static int _activations;
 
         // Момент последней активации по секундомеру процесса (Stopwatch.GetTimestamp), а не
@@ -35,15 +42,16 @@ namespace VlessVpnTask
             FileLog.Init();
             System.Threading.Interlocked.Exchange(ref _lastActivationTicks, Stopwatch.GetTimestamp());
 
-            // Deferral берём на КАЖДУЮ активацию и держим до выхода процесса.
-            var deferral = taskInstance.GetDeferral();
-            lock (_gate) _deferrals.Add(deferral);
-            taskInstance.Canceled += OnCanceled;
+            // Deferral берём на КАЖДУЮ активацию и держим до выхода процесса — если только
+            // система не отменит саму эту активацию (см. OnCanceled).
+            int n = System.Threading.Interlocked.Increment(ref _activations);
+            var activation = new Activation { Number = n, Deferral = taskInstance.GetDeferral() };
+            lock (_gate) _held.Add(activation);
+            taskInstance.Canceled += (sender, reason) => OnCanceled(activation, reason);
 
             // Каждая активация — событие платформы (подключение, отключение, повторный
             // набор). Раньше они уходили только в Debug.WriteLine, и по журналу телефона
             // нельзя было понять, сколько раз система поднимала плагин и в каком процессе.
-            int n = System.Threading.Interlocked.Increment(ref _activations);
             FileLog.Important($"[BG TASK] Активация #{n} (pid {TunnelContract.CurrentProcessId()}).");
 
             // Замок жизни процесса — до того, как плагин начнёт работу: приложение должно
@@ -101,15 +109,52 @@ namespace VlessVpnTask
             }
         }
 
-        private void OnCanceled(IBackgroundTaskInstance sender, BackgroundTaskCancellationReason reason)
+        // Система отменяет не процесс, а одну активацию, и причины бывают двух родов.
+        // Terminating, LoggingOff, ServicingUpdate, Uninstall — процессу конец (обновление
+        // пакета, выключение телефона): отмена приходит каждой активации, и туннель надо
+        // закрыть штатно. Остальные — претензия к самой активации. 14 октября активация без
+        // Connect и Disconnect, пришедшая на пятом часу работы туннеля, через 25 с была
+        // отменена с причиной ExecutionTimeExceeded; прежний обработчик на любую отмену
+        // останавливал канал, и рабочий туннель гас из-за активации, которая его не
+        // держала. Теперь такой активации завершаем её собственную отсрочку (у отменённой
+        // задачи на это 5 с), а туннель и остальные активации не трогаем. Если отменённая —
+        // последняя из удерживаемых, процесс держать больше нечем, и идём прежним путём.
+        private static void OnCanceled(Activation activation, BackgroundTaskCancellationReason reason)
         {
-            FileLog.Important($"[BG TASK] Отмена задачи системой, причина: {reason}");
+            bool processEnds = reason == BackgroundTaskCancellationReason.Terminating
+                            || reason == BackgroundTaskCancellationReason.LoggingOff
+                            || reason == BackgroundTaskCancellationReason.ServicingUpdate
+                            || reason == BackgroundTaskCancellationReason.Uninstall;
+
+            int others;
+            lock (_gate) others = _held.Count - (activation.Released ? 0 : 1);
+
+            FileLog.Important($"[BG TASK] Отмена задачи системой, причина: {reason} (активация #{activation.Number}, других удерживается: {others})");
+
+            if (!processEnds && others > 0)
+            {
+                Release(activation);
+                FileLog.Important($"[BG TASK] Отменена только активация #{activation.Number} — её отсрочку завершил, туннель и процесс не трогаю.");
+                return;
+            }
 
             // Раньше сюда передавался null, и канал оставался нетронутым: система узнавала
             // о конце сеанса только по смерти процесса. Останавливаем канал текущего сеанса.
             try { _plugin.Disconnect(_plugin.CurrentChannel); }
             catch (Exception ex) { FileLog.Important($"[BG TASK] Disconnect при отмене не удался: {ex.Message}"); }
             RequestExit("отмена системой");
+        }
+
+        // Завершить отсрочку одной активации. Повторный вызов ничего не делает.
+        private static void Release(Activation activation)
+        {
+            lock (_gate)
+            {
+                if (activation.Released) return;
+                activation.Released = true;
+                _held.Remove(activation);
+            }
+            try { activation.Deferral.Complete(); } catch { }
         }
 
         private void OnPluginDisconnected()
@@ -573,15 +618,16 @@ namespace VlessVpnTask
         // отсрочки разом, по одной копии списка: вызывать чужой код под замком незачем.
         private static void CompleteAllDeferrals()
         {
-            BackgroundTaskDeferral[] all;
+            Activation[] all;
             lock (_gate)
             {
-                all = _deferrals.ToArray();
-                _deferrals.Clear();
+                all = _held.ToArray();
+                _held.Clear();
+                foreach (var a in all) a.Released = true;
             }
-            foreach (var d in all)
+            foreach (var a in all)
             {
-                try { d.Complete(); } catch { }
+                try { a.Deferral.Complete(); } catch { }
             }
         }
     }
