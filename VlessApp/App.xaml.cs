@@ -78,22 +78,48 @@ namespace VlessApp
         // просто убивает. Поэтому приложение всю свою жизнь держит этот файл открытым
         // монопольно, а туннель время от времени проверяет, не освободился ли он.
         // Освобождается файл только со смертью процесса — это и есть сигнал.
+        //
+        // Замок берём, пока не возьмём. Раньше после десяти попыток (2 с) приложение
+        // сдавалось, и цена была невелика: туннель просто не узнавал о его закрытии. Теперь
+        // процесс туннеля, не видя замка полминуты, гасит туннель и выходит сам — без замка
+        // живое приложение для него неотличимо от закрытого.
         internal const string AliveLockName = "app.alive";
         private static FileStream _aliveLock;
+        private static bool _aliveLockTrying;   // только поток интерфейса
 
         private static async void HoldAliveLock()
         {
-            if (_aliveLock != null) return;
-            string path = Path.Combine(ApplicationData.Current.LocalFolder.Path, AliveLockName);
-
-            // Туннель может как раз в этот миг проверять файл — тогда повторяем.
-            for (int i = 0; i < 10 && _aliveLock == null; i++)
+            if (_aliveLock != null || _aliveLockTrying) return;
+            _aliveLockTrying = true;
+            try
             {
-                try { _aliveLock = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-                catch { await Task.Delay(200); }
+                string path = Path.Combine(ApplicationData.Current.LocalFolder.Path, AliveLockName);
+
+                // Туннель может как раз в этот миг проверять файл, а при быстром перезапуске
+                // его ещё держит прежний процесс приложения — тогда повторяем.
+                for (int attempt = 1; _aliveLock == null; attempt++)
+                {
+                    try
+                    {
+                        _aliveLock = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                        if (attempt > 10) AppLog.W("[ЖИЗНЬ] app.alive занят с попытки " + attempt + ".");
+                    }
+                    catch
+                    {
+                        if (attempt == 10)
+                            AppLog.W("[ЖИЗНЬ] app.alive занять не удаётся — повторяю раз в секунду. Без него туннель считает, что приложения нет, и через полминуты гаснет.");
+                        await Task.Delay(attempt < 10 ? 200 : 1000);
+                    }
+                }
             }
-            if (_aliveLock == null)
-                AppLog.W("[ЖИЗНЬ] Не удалось занять app.alive — туннель не узнает о закрытии приложения.");
+            catch (Exception ex)
+            {
+                AppLog.W("[ЖИЗНЬ] app.alive: " + ex.Message);
+            }
+            finally
+            {
+                _aliveLockTrying = false;
+            }
         }
 
         protected override void OnLaunched(LaunchActivatedEventArgs e)
