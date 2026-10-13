@@ -360,6 +360,7 @@ namespace VlessVpnTask
         private static LockState _guardLastSeen = LockState.Unknown;
         private static int _guardStreak;     // выходов сторожа подряд перед этим процессом
         private static bool _guardGaveUp;
+        private static int _guardSeenGen;    // подключение, которое сторож уже учёл
 
         private static void StartAppGuard()
         {
@@ -382,9 +383,19 @@ namespace VlessVpnTask
             if (System.Threading.Interlocked.Exchange(ref _appGuardBusy, 1) == 1) return;
             try
             {
-                // Подключение в этом процессе — настоящее событие: подъёмы вхолостую кончились.
-                if (_guardStreak != 0 && System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration) != 0)
+                // Подключение в этом процессе — настоящее событие: подъёмы вхолостую кончились,
+                // а отсрочка для его туннеля считается заново, от конца Connect. Иначе она шла
+                // бы от первого тика процесса: Connect из настроек длиной 20 с оставлял бы
+                // туннелю десять секунд, а в процессе, простоявшем без приложения час, туннель
+                // гас бы на первом же тике после подъёма.
+                int gen = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration);
+                bool connecting = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectInFlight) > 0;
+                bool newConnect = connecting || gen != _guardSeenGen;
+                if (newConnect)
+                {
+                    _guardSeenGen = gen;
                     ResetGuardStreak();
+                }
 
                 var app = TunnelContract.ProbeLock(TunnelContract.AppLockName);
                 if (app != LockState.Free)
@@ -406,14 +417,14 @@ namespace VlessVpnTask
                     _guardLastSeen = LockState.Free;
                     FileLog.Important($"[APP GUARD] Приложение не отвечает — жду его {AppGuardGraceMs / 1000} с.");
                 }
-                if (!_noApp.IsRunning) _noApp.Start();
+                if (newConnect || !_noApp.IsRunning) _noApp.Restart();
+
+                // Connect на стеке — его исход разберёт следующий тик.
+                if (connecting) return;
 
                 long ms = _noApp.ElapsedMilliseconds;
                 if (ms < AppGuardGraceMs) return;
                 if (_sinceGuardActed.IsRunning && _sinceGuardActed.ElapsedMilliseconds < AppGuardRefireMs) return;
-
-                // Connect на стеке — его исход разберёт следующий тик.
-                if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectInFlight) > 0) return;
 
                 if (_plugin.IsConnected)
                 {
