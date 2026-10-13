@@ -1730,12 +1730,19 @@ namespace VlessVpnTask
         private volatile bool _appSeenAlive;
         private volatile bool _appWatchFirstTick;   // следующий тик — первый после запуска наблюдения
 
+        // Номер «приложение закрывают» на начало сеанса (см. TunnelContract.MarkAppClosing).
+        private long _appClosingBaseline;
+
         // В начале Connect. Холодный старт начинает наблюдение с чистого листа; взвод будет
         // только после подъёма. Что видно о приложении сейчас, пишем в журнал: по нему
         // отличают закрытие во время подключения от закрытия после.
         private void ResetAppWatchAtConnect(bool restartOverLiveTun)
         {
-            if (!restartOverLiveTun) _appSeenAlive = false;
+            if (!restartOverLiveTun)
+            {
+                _appSeenAlive = false;
+                _appClosingBaseline = TunnelContract.ReadAppClosingSeq();
+            }
             var app = TunnelContract.ProbeLock(TunnelContract.AppLockName);
             string seen = app == LockState.Held ? "открыто" : app == LockState.Free ? "не запущено" : "не видно";
             FileLog.Important($"[APP WATCH] При подключении приложение {seen}"
@@ -1768,6 +1775,19 @@ namespace VlessVpnTask
             if (System.Threading.Interlocked.Exchange(ref _appWatchBusy, 1) == 1) return;
             try
             {
+                // Приложение само сказало, что его закрывают. Замок при этом может оставаться
+                // занятым: процесс закрытого приложения система снимает не сразу.
+                long closing = TunnelContract.ReadAppClosingSeq();
+                if (closing != _appClosingBaseline)
+                {
+                    _appClosingBaseline = closing;
+                    FileLog.Important("[APP WATCH] Приложение сообщило, что его окно закрыли, — прошу систему отключить профиль");
+                    StopAppWatch();
+                    try { EndSessionFromPlugin("приложение закрыто пользователем"); }
+                    catch (Exception ex) { FileLog.Important($"[APP WATCH] Отключение не удалось: {ex.Message}"); }
+                    return;
+                }
+
                 var state = TunnelContract.ProbeLock(TunnelContract.AppLockName);
                 bool firstTick = _appWatchFirstTick;
                 _appWatchFirstTick = false;

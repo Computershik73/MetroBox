@@ -66,6 +66,7 @@ namespace VlessVpnTask
         private const string LockPidKey = "s_LockPid";
         private const string LockAtKey = "s_LockAt";
         private const string IdleReleasesKey = "s_IdleReleases";
+        private const string AppClosingSeqKey = "s_AppClosingSeq";
         private const string IpCacheKey = "v_IpCache";
 
         // Кэш адреса до 1.4.0.5: один адрес на всех и имя, для которого он разрешён.
@@ -292,6 +293,24 @@ namespace VlessVpnTask
         public static long ReadEndRequestedAtTicks()
         {
             try { return (Settings[EndRequestedAtKey] as long?) ?? 0; } catch { return 0; }
+        }
+
+        // ===================== приложение закрывают (пишет приложение) =====================
+
+        // Приложение пишет это, когда система сообщает ему, что его окно закрыли. Процесс
+        // приложения после этого может жить ещё долго (14 октября его замок оставался
+        // занят до конца сеанса), так что по одному app.alive закрытия не увидеть. Номер
+        // только растёт; плагин запоминает его в начале сеанса и завершает сеанс, когда
+        // номер вырос.
+        public static void MarkAppClosing()
+        {
+            try { Settings[AppClosingSeqKey] = ((Settings[AppClosingSeqKey] as long?) ?? 0) + 1; }
+            catch { }
+        }
+
+        public static long ReadAppClosingSeq()
+        {
+            try { return (Settings[AppClosingSeqKey] as long?) ?? 0; } catch { return 0; }
         }
 
         // ===================== активации без подключения (пишет плагин) =====================

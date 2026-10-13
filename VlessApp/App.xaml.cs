@@ -16,6 +16,7 @@ using Windows.UI.Xaml.Data;
 using Windows.UI.Xaml.Input;
 using Windows.UI.Xaml.Media;
 using Windows.UI.Xaml.Navigation;
+using Windows.UI.ViewManagement;
 
 namespace VlessApp
 {
@@ -83,6 +84,63 @@ namespace VlessApp
         // сдавалось, и цена была невелика: туннель просто не узнавал о его закрытии. Теперь
         // процесс туннеля, не видя замка полминуты, гасит туннель и выходит сам — без замка
         // живое приложение для него неотличимо от закрытого.
+        // ===================== журнал жизни приложения =====================
+        //
+        // applife.txt: запуск, уход в фон, возврат, закрытие окна. Отдельно от applog.txt:
+        // тот начинается заново на каждый запуск, а вопрос как раз в том, что происходит с
+        // приложением между запусками. 14 октября, по словам пользователя, приложение
+        // закрыли при поднятом туннеле, а замок app.alive оставался занят до конца сеанса:
+        // процесс закрытого приложения система не сняла, и туннель не погас. По этому
+        // журналу видно, какие события приложение при закрытии получает на самом деле.
+        private const string LifeLogName = "applife.txt";
+        private const long LifeLogMaxBytes = 64 * 1024;
+
+        internal static void Life(string what)
+        {
+            try
+            {
+                string path = Path.Combine(ApplicationData.Current.LocalFolder.Path, LifeLogName);
+                try
+                {
+                    var info = new FileInfo(path);
+                    if (info.Exists && info.Length > LifeLogMaxBytes) File.Delete(path);
+                }
+                catch { }
+                File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  pid="
+                                         + VlessVpnTask.TunnelContract.CurrentProcessId() + "  " + what + "\r\n");
+            }
+            catch { }
+        }
+
+        // Окно закрыли — говорим об этом туннелю сразу, одной записью в настройки: на
+        // большее времени может не быть, процесс вот-вот заморозят.
+        private static void SayClosing(string source)
+        {
+            VlessVpnTask.TunnelContract.MarkAppClosing();
+            Life(source + " → сообщил туннелю, что окно закрыли");
+        }
+
+        private static bool _lifeHooked;
+
+        // Только из OnLaunched: конструктор выполняется и в процессе туннеля, а окна там нет.
+        private void HookLifecycle()
+        {
+            if (_lifeHooked) return;
+            _lifeHooked = true;
+
+            this.Resuming += (s, e) => Life("Resuming");
+            this.EnteredBackground += (s, e) => Life("EnteredBackground");
+            this.LeavingBackground += (s, e) => Life("LeavingBackground");
+            try
+            {
+                Window.Current.VisibilityChanged += (s, e) => Life("Window.VisibilityChanged visible=" + e.Visible);
+                Window.Current.Closed += (s, e) => SayClosing("Window.Closed");
+                ApplicationView.GetForCurrentView().Consolidated +=
+                    (s, e) => SayClosing("View.Consolidated (user=" + e.IsUserInitiated + ")");
+            }
+            catch (Exception ex) { Life("подписка на события окна не удалась: " + ex.Message); }
+        }
+
         internal const string AliveLockName = "app.alive";
         private static FileStream _aliveLock;
         private static bool _aliveLockTrying;   // только поток интерфейса
@@ -146,6 +204,9 @@ namespace VlessApp
             // выгрузки, о которой пользователь не просил, — только записываем.
             AppLog.W("[ЖИЗНЬ] pid=" + VlessVpnTask.TunnelContract.CurrentProcessId() +
                      ", PreviousExecutionState=" + e.PreviousExecutionState);
+            Life("OnLaunched prev=" + e.PreviousExecutionState + ", prelaunch=" + e.PrelaunchActivated
+                 + ", окно " + (Window.Current.Content == null ? "новое" : "уже есть"));
+            HookLifecycle();
             HoldAliveLock();
 
             Frame rootFrame = Window.Current.Content as Frame;
@@ -184,6 +245,7 @@ namespace VlessApp
         // туннель узнаёт о нём сам, по освободившемуся app.alive.
         private void OnSuspending(object sender, SuspendingEventArgs e)
         {
+            Life("Suspending");
             var deferral = e.SuspendingOperation.GetDeferral();
             // Позволяем VPN-клиенту продолжать работу в фоне при сворачивании приложения
             deferral.Complete();
