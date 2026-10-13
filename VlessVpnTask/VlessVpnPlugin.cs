@@ -200,9 +200,8 @@ namespace VlessVpnTask
         internal VpnChannel CurrentChannel => _channel;
 
         // Сколько Connect выполняется прямо сейчас и сколько их уже завершилось в этом
-        // процессе (любым исходом). Фоновая задача по ним решает, можно ли выходить:
-        // пока Connect на стеке, выход убил бы его на середине, а до первого завершённого
-        // Connect процесс только что родился и ждёт своего подключения.
+        // процессе (любым исходом). Фоновая задача по ним решает, можно ли отпускать
+        // отсрочки: пока Connect на стеке, процесс мог бы уйти из-под него на середине.
         internal static int ConnectInFlight;
         internal static int ConnectsFinished;
 
@@ -474,7 +473,7 @@ namespace VlessVpnTask
             catch (Exception ex) { FileLog.Important($"[END] TerminateConnection не удался: {ex.Message}"); }
 
             PublishState(TunnelContract.PhaseFailed, "отказ: повторный набор после закрытия приложения");
-            VpnBackgroundTask.RequestExit("отказ в повторном наборе");
+            VpnBackgroundTask.RequestRelease("отказ в повторном наборе");
         }
 
         private void ConnectCore(VpnChannel channel, System.Threading.CancellationToken ct)
@@ -501,7 +500,9 @@ namespace VlessVpnTask
             ServerIp = null;
             PhysicalAdapter = null;
             PhysicalIp = null;
-            System.Threading.Interlocked.Increment(ref ConnectGeneration);
+            // Фоновая задача по этому номеру узнаёт, какая активация принесла подключение:
+            // её отсрочка и держит процесс до конца сеанса.
+            VpnBackgroundTask.NoteConnectStarted(System.Threading.Interlocked.Increment(ref ConnectGeneration));
             _disconnected = false;
             IsConnected = false;
             SetTunnelUp(false);
@@ -804,7 +805,7 @@ namespace VlessVpnTask
             {
                 bool cancelled = _connectAborted || _disconnected;
                 // Для системы канал поднят, даже если сеанс отменён: процесс должен дожить
-                // до её Disconnect, а правило выхода смотрит на IsConnected.
+                // до её Disconnect, а правило отпускания задачи смотрит на IsConnected.
                 IsConnected = !_disconnected;
 
                 if (!cancelled)
@@ -841,8 +842,8 @@ namespace VlessVpnTask
         //    ПАРАМЕТРА; при повторном Connect поверх живого TUN документация
         //    TerminateConnection не велит, там старый канал ещё поднят — просим систему
         //    отключить профиль;
-        //  - выход процесса просим в самом конце; правило выхода дождётся, пока Connect
-        //    вернёт управление.
+        //  - отпустить задачу просим в самом конце; правило отпускания дождётся, пока
+        //    Connect вернёт управление.
         private void FailConnect(VpnChannel channel, string why, bool restartOverLiveTun)
         {
             FileLog.Important($"[VPN PLUGIN ERROR] {why}");
@@ -871,7 +872,7 @@ namespace VlessVpnTask
                 EndSessionFromPlugin(why);
             }
 
-            VpnBackgroundTask.RequestExit("подключение не удалось");
+            VpnBackgroundTask.RequestRelease("подключение не удалось");
         }
 
         // Disconnect без Stop() и без события отключения — для неудавшегося Connect.
@@ -927,7 +928,7 @@ namespace VlessVpnTask
             PublishState(TunnelContract.PhaseDown, "");
             FileLog.Important($"{SessionTag} down");
 
-            // Фоновая задача по этому событию просит выход процесса.
+            // Фоновая задача по этому событию отпускает отсрочки сеанса.
             try { Disconnected?.Invoke(); } catch { }
             FileLog.Important("[VPN PLUGIN] Disconnect: ресурсы освобождены.");
         }
@@ -989,7 +990,7 @@ namespace VlessVpnTask
         // сказано, что так делать нельзя: после остановки канала самим плагином система
         // тут же набирает профиль заново. Плагин должен попросить систему отключить
         // ПРОФИЛЬ (VpnManagementAgent.DisconnectProfileAsync), и тогда система сама зовёт
-        // наш Disconnect — штатный путь со всей уборкой и выходом процесса.
+        // наш Disconnect — штатный путь со всей уборкой.
         //
         // Ждать DisconnectProfileAsync на потоке платформы нельзя: отключая профиль,
         // система сама полезет в плагин, и вышла бы взаимная блокировка. Поэтому всё —
@@ -1014,8 +1015,8 @@ namespace VlessVpnTask
         private volatile string _endWantedReason = "";
         private volatile bool _endWantedForApp;   // повод — закрытие приложения
 
-        // Плагин ждёт, пока система отключит профиль. Выходить процессу в это время рано:
-        // отключение профиля оборвалось бы на середине.
+        // Плагин ждёт, пока система отключит профиль. Отпускать задачу в это время рано:
+        // процесс могли бы снять, и отключение профиля оборвалось бы на середине.
         internal bool EndingSession => System.Threading.Volatile.Read(ref _endingSession) == 1;
 
         // appClosed — повод в том, что приложения больше нет. Такую просьбу для следующего
@@ -1163,10 +1164,10 @@ namespace VlessVpnTask
                     // подал, наблюдение остановил, и его надо вернуть.
                     if (newerWanted) RearmAppWatchIfUp();
 
-                    // Запрос выхода от Disconnect мог прийти, пока мы ждали ответа службы VPN,
-                    // и тогда его отложили. Просим снова: правило выхода само откажется, если
-                    // в процессе уже идёт новый сеанс.
-                    VpnBackgroundTask.RequestExit("сеанс завершён плагином");
+                    // Просьба отпустить задачу от Disconnect могла прийти, пока мы ждали
+                    // ответа службы VPN, и тогда её отложили. Просим снова: правило само
+                    // откажется, если в процессе уже идёт новый сеанс.
+                    VpnBackgroundTask.RequestRelease("сеанс завершён плагином");
                 }
             }
         }
@@ -1496,8 +1497,8 @@ namespace VlessVpnTask
         // впустую. Здесь плагин прямо говорит, поднят туннель или нет.
         private const string TunnelUpKey = "v_TunnelUp";
 
-        // Номер подключения. Фоновая задача по нему понимает, что пока процесс
-        // дозакрывался, система пришла с новым подключением, и выходить уже нельзя.
+        // Номер подключения. Фоновая задача по нему понимает, что пока прежний сеанс
+        // дозакрывался, система пришла с новым подключением, и отпускать задачу нельзя.
         internal static int ConnectGeneration;
 
         private static void SetTunnelUp(bool up)

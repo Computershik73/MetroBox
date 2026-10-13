@@ -10,48 +10,78 @@ namespace VlessVpnTask
 {
     public sealed class VpnBackgroundTask : IBackgroundTask
     {
-        
-
         private static readonly VlessVpnPlugin _plugin = new VlessVpnPlugin();
         private static readonly object _gate = new object();
         private static bool _wired;
 
-        // Активации процесса, чьи отсрочки ещё удерживаются. Раньше была одна статическая
-        // переменная, и каждая новая активация затирала прежнюю отсрочку: та так и
-        // оставалась незавершённой, а при выходе завершалась только последняя. Теперь при
-        // выходе завершаются все. Доступ только под _gate.
+        // ===================== активации и их отсрочки =====================
+        //
+        // Каждое событие платформы приходит своей активацией фоновой задачи. До 1.4.0.9
+        // отсрочка бралась на каждую активацию и держалась до выхода процесса, а выходил
+        // процесс сам, через CoreApplication.Exit. Журналы с телефона показали, чем это
+        // кончается:
+        //  - активация, не принёсшая ни Connect, ни Disconnect, для системы — задача,
+        //    которая числится работающей и ничего не делает. При поднятом туннеле такую
+        //    отменили через 25 с (ExecutionTimeExceeded, 14 октября 01:03), и прежний
+        //    обработчик погасил из-за неё туннель, работавший шестой час. Без туннеля —
+        //    через пять минут (IdleTask, 14 октября 03:03);
+        //  - после сеанса процесс исчезал раньше, чем успевал выйти сам, — с незавершёнными
+        //    задачами, — и система тут же поднимала новый с двумя активациями без
+        //    подключения. 14 октября подключение, набранное через 20 с после этого,
+        //    кончилось ошибкой 691, не дойдя до плагина;
+        //  - CoreApplication.Exit процесс не убивает: 14 октября в 03:03 «вышедший» процесс
+        //    остался жить с plugin.alive в руках, а система подняла рядом второй, который
+        //    больше восьми минут пытался занять этот замок.
+        //
+        // Теперь задача ведёт себя как обычная фоновая задача: отсрочка держится, только
+        // пока она нужна. Активация, принёсшая Connect, держит процесс до конца сеанса.
+        // Любая другая (Disconnect, событие без вызова плагина) отпускается через
+        // ActivationSettleMs. После сеанса отпускается всё, что осталось. Сами из процесса
+        // не выходим: его жизнью распоряжается система.
+
         private sealed class Activation
         {
             public int Number;
             public BackgroundTaskDeferral Deferral;
-            public int GenAtStart;  // номер подключения на момент активации
-            public bool Released;   // отсрочка завершена; только под _gate
+            public long ArrivedTs;   // Stopwatch.GetTimestamp() на входе в Run
+            public int ConnectGen;   // подключение, которое она держит; 0 — никакого. Под _gate
+            public bool Released;    // отсрочка завершена. Под _gate
         }
 
+        // Активации, чьи отсрочки ещё удерживаются. Доступ только под _gate.
         private static readonly List<Activation> _held = new List<Activation>();
         private static int _activations;
 
+        // Connect приходит через 16–94 мс после своей активации, Disconnect — в ту же
+        // миллисекунду. Секунда — десятикратный запас.
+        private const int ActivationSettleMs = 1000;
+
         // Момент последней активации по секундомеру процесса (Stopwatch.GetTimestamp), а не
         // по часам: шаг системного времени назад (синхронизация по сети оператора) делал
-        // «прошло с активации» отрицательным, и выход откладывался на величину шага — всё это
-        // время процесс держал plugin.alive, а приложение ждало его ухода. long на ARM
-        // пишется не атомарно — только через Interlocked.
+        // «прошло с активации» отрицательным. long на ARM пишется не атомарно — только
+        // через Interlocked.
         private static long _lastActivationTicks;
+
+        private static long MsBetween(long fromTs, long toTs)
+        {
+            return (toTs - fromTs) * 1000 / Stopwatch.Frequency;
+        }
+
+        // Сеанс идёт: Connect на стеке или туннель поднят и ещё не разобран.
+        private static bool SessionLive()
+        {
+            return System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectInFlight) > 0
+                   || (_plugin.IsConnected && !_plugin.SessionEnded);
+        }
 
         public void Run(IBackgroundTaskInstance taskInstance)
         {
             FileLog.Init();
-            System.Threading.Interlocked.Exchange(ref _lastActivationTicks, Stopwatch.GetTimestamp());
+            long now = Stopwatch.GetTimestamp();
+            System.Threading.Interlocked.Exchange(ref _lastActivationTicks, now);
 
-            // Deferral берём на КАЖДУЮ активацию и держим до выхода процесса — если только
-            // система не отменит саму эту активацию (см. OnCanceled).
             int n = System.Threading.Interlocked.Increment(ref _activations);
-            var activation = new Activation
-            {
-                Number = n,
-                Deferral = taskInstance.GetDeferral(),
-                GenAtStart = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration),
-            };
+            var activation = new Activation { Number = n, Deferral = taskInstance.GetDeferral(), ArrivedTs = now };
             lock (_gate) _held.Add(activation);
             taskInstance.Canceled += (sender, reason) => OnCanceled(activation, reason);
 
@@ -99,294 +129,367 @@ namespace VlessVpnTask
                 }
             }
 
+            // Срок активации считаем от её прихода и заводим до ProcessEventAsync: если тот
+            // не вернётся, решение об отсрочке всё равно будет принято.
+            var settle = SettleActivationAsync(activation);
+
+            var sw = Stopwatch.StartNew();
             try
             {
-                // ProcessEventAsync здесь возвращает void: метод сам запускает цикл событий,
-                // а процесс держится живым за счёт удержания deferral. Сессию завершают
-                // OnPluginDisconnected (штатное/ошибочное отключение) и OnCanceled (Cancel).
+                // Плагин один на процесс; событие активации платформа передаёт ему сама.
+                // Сеанс завершают OnPluginDisconnected (штатное или ошибочное отключение) и
+                // OnCanceled (отмена задачи системой).
                 VpnChannel.ProcessEventAsync(_plugin, taskInstance.TriggerDetails);
             }
             catch (Exception ex)
             {
                 // Живой сеанс из-за сбоя одного события не гасим: если туннель поднят,
-                // правило выхода само откажется.
+                // правило отпускания само откажется.
                 FileLog.Important($"[BG TASK ERROR] ProcessEventAsync кинул исключение: {ex.Message}");
-                RequestExit("ошибка ProcessEventAsync");
+                RequestRelease("ошибка ProcessEventAsync");
             }
 
-            Task.Delay(IdleActivationMs).ContinueWith(_ => ReleaseIfIdle(activation));
+            // По этой строке видно, выполняется ли Connect внутри ProcessEventAsync: тогда
+            // вызов длится столько же, сколько сам Connect. Быстрый возврат не пишем.
+            if (sw.ElapsedMilliseconds >= 200)
+                FileLog.Important($"[BG TASK] Активация #{n}: ProcessEventAsync вернулся через {sw.ElapsedMilliseconds} мс.");
+        }
+
+        // Плагин зовёт это в начале каждого Connect, сразу после смены номера подключения.
+        // Подключение записываем за активациями, пришедшими за последнюю секунду: одна из
+        // них его и принесла. Если таких нет (Connect пришёл позже обычного) — за самой
+        // свежей из удерживаемых: у сеанса должна быть хоть одна своя отсрочка.
+        internal static void NoteConnectStarted(int gen)
+        {
+            long now = Stopwatch.GetTimestamp();
+            int owners = 0;
+            lock (_gate)
+            {
+                Activation newest = null;
+                foreach (var a in _held)
+                {
+                    if (newest == null || a.ArrivedTs > newest.ArrivedTs) newest = a;
+                    if (MsBetween(a.ArrivedTs, now) <= ActivationSettleMs)
+                    {
+                        a.ConnectGen = gen;
+                        owners++;
+                    }
+                }
+                if (owners == 0 && newest != null)
+                {
+                    newest.ConnectGen = gen;
+                    owners = 1;
+                }
+            }
+            if (owners == 0)
+                FileLog.Important($"[BG TASK] Подключение #{gen} началось без единой удерживаемой активации — процесс держит только система.");
+
+            // Настоящее событие: счёт активаций без подключения начинается заново.
+            ResetIdleReleases();
         }
 
         // ===================== активация без подключения =====================
         //
-        // Connect приходит через 16–94 мс после своей активации, Disconnect — в ту же
-        // миллисекунду. Активация, за которой при поднятом туннеле не последовало ни того,
-        // ни другого, туннелю ничего не даёт, но её отсрочка числится за работающей задачей,
-        // и через 25 с система отменяет её с причиной ExecutionTimeExceeded (14 октября в
-        // 01:03 — после этого процесс исчез меньше чем за секунду). Не доводим до этого:
-        // через IdleActivationMs завершаем такую отсрочку сами. Процесс при этом держат
-        // активации самого сеанса, поэтому отпускаем, только если удерживаются и другие.
+        // Через ActivationSettleMs после прихода активации решаем, держать ли её отсрочку.
+        // Принесла Connect — держим до конца сеанса. Нет — завершаем: такой активации
+        // делать больше нечего, и чем дольше она числится работающей, тем вернее система
+        // отменит её сама (см. шапку раздела выше).
         //
-        // Без туннеля ничего не меняем: активации, с которыми система поднимает процесс
-        // вхолостую, она не отменяет часами, а держится такой процесс только на них.
-        private const int IdleActivationMs = 10000;
+        // Защита от круга. Система поднимает процесс с двумя активациями без подключения
+        // всякий раз, когда прежний процесс исчез. Если бы она делала так и в ответ на
+        // завершение этих активаций, получился бы круг «подняла — отпустили — подняла».
+        // Поэтому отпущенные без сеанса активации считаем подряд, через все процессы (счёт
+        // лежит в настройках и обнуляется только настоящим Connect), и после
+        // IdleReleaseLimit перестаём отпускать: такие держим, как до 1.4.0.9. Активации,
+        // отпущенные при поднятом туннеле, в счёт не идут: там процесс держит сеанс.
 
-        private static void ReleaseIfIdle(Activation activation)
+        private const int IdleReleaseLimit = 8;
+
+        private static int _idleReleases = -1;   // -1 — ещё не прочитан. Под _gate
+        private static bool _idleLimitLogged;    // под _gate
+
+        private static async Task SettleActivationAsync(Activation a)
         {
             try
             {
-                int others;
+                await Task.Delay(ActivationSettleMs).ConfigureAwait(false);
+
+                bool sessionLive = SessionLive();
+                int gen = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration);
+
+                bool released = false, adopted = false, limited = false;
+                int left = 0, idleCount = -1;
                 lock (_gate)
                 {
-                    if (activation.Released || _exitStarted) return;
-                    others = _held.Count - 1;
+                    if (a.Released || a.ConnectGen != 0) return;
+
+                    if (sessionLive && !AnyOwnerHeldLocked())
+                    {
+                        // Сеанс идёт, а своей отсрочки у него нет (его активацию уже
+                        // отпустили или отменили) — процесс держать больше нечем.
+                        a.ConnectGen = gen;
+                        adopted = true;
+                    }
+                    else
+                    {
+                        if (!sessionLive)
+                        {
+                            if (_idleReleases < 0) _idleReleases = TunnelContract.ReadIdleReleases();
+                            if (_idleReleases >= IdleReleaseLimit)
+                            {
+                                limited = !_idleLimitLogged;
+                                _idleLimitLogged = true;
+                                if (!limited) return;
+                            }
+                            else
+                            {
+                                idleCount = ++_idleReleases;
+                            }
+                        }
+
+                        if (!limited)
+                        {
+                            a.Released = true;
+                            _held.Remove(a);
+                            released = true;
+                            left = _held.Count;
+                        }
+                    }
                 }
-                if (others <= 0) return;
 
-                // После активации начался Connect — возможно, её собственный: такую держим.
-                if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration) != activation.GenAtStart) return;
-                if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectInFlight) > 0) return;
-                if (!_plugin.IsConnected || _plugin.SessionEnded) return;
+                if (idleCount >= 0) TunnelContract.WriteIdleReleases(idleCount);
 
-                Release(activation);
-                FileLog.Important($"[BG TASK] Активация #{activation.Number} за {IdleActivationMs / 1000} с не принесла ни подключения, ни отключения — её отсрочку завершил. Туннель держат остальные активации ({others}).");
+                if (released)
+                {
+                    try { a.Deferral.Complete(); } catch { }
+                    FileLog.Important($"[BG TASK] Активация #{a.Number} подключения не принесла — её отсрочку завершил (удерживается ещё: {left})."
+                                      + (idleCount >= 0 ? $" Без сеанса подряд: {idleCount}." : ""));
+                }
+                else if (adopted)
+                {
+                    FileLog.Important($"[BG TASK] У идущего сеанса нет своей удерживаемой активации — оставляю за ним активацию #{a.Number}.");
+                }
+                else if (limited)
+                {
+                    FileLog.Important($"[BG TASK] Активации без подключения идут одна за другой ({IdleReleaseLimit} подряд без единого Connect) — похоже на круг. Активацию #{a.Number} и следующие держу, как до 1.4.0.9.");
+                }
             }
             catch (Exception ex)
             {
-                try { FileLog.Important($"[BG TASK] Не удалось отпустить активацию #{activation.Number}: {ex.Message}"); } catch { }
+                try { FileLog.Important($"[BG TASK] Не удалось решить судьбу активации #{a.Number}: {ex.Message}"); } catch { }
             }
         }
 
-        // Система отменяет не процесс, а одну активацию, и причины бывают двух родов.
-        // Terminating, LoggingOff, ServicingUpdate, Uninstall — процессу конец (обновление
-        // пакета, выключение телефона): отмена приходит каждой активации, и туннель надо
-        // закрыть штатно. Остальные — претензия к самой активации. 14 октября активация без
-        // Connect и Disconnect, пришедшая на шестом часу работы туннеля, через 25 с была
-        // отменена с причиной ExecutionTimeExceeded; прежний обработчик на любую отмену
-        // останавливал канал, и рабочий туннель гас из-за активации, которая его не
-        // держала. Теперь такой активации завершаем её собственную отсрочку (у отменённой
-        // задачи на это 5 с), а туннель и остальные активации не трогаем. Если отменённая —
-        // последняя из удерживаемых, процесс держать больше нечем, и идём прежним путём.
-        private static void OnCanceled(Activation activation, BackgroundTaskCancellationReason reason)
+        // Только под _gate.
+        private static bool AnyOwnerHeldLocked()
+        {
+            foreach (var a in _held)
+                if (a.ConnectGen != 0) return true;
+            return false;
+        }
+
+        private static void ResetIdleReleases()
+        {
+            lock (_gate)
+            {
+                _idleLimitLogged = false;
+                if (_idleReleases == 0) return;
+                _idleReleases = 0;
+            }
+            TunnelContract.WriteIdleReleases(0);
+        }
+
+        // ===================== отмена задачи системой =====================
+        //
+        // Система отменяет не процесс, а одну активацию. Terminating, LoggingOff,
+        // ServicingUpdate, Uninstall значат, что процессу конец (обновление пакета,
+        // выключение телефона): отмена приходит каждой активации, и туннель надо закрыть
+        // штатно. С остальными причинами прежний обработчик поступал так же — и 14 октября
+        // погасил рабочий туннель из-за активации, которая его не держала. Теперь туннель
+        // закрываем, только если отменили активацию, на которой держится нынешний сеанс
+        // (её подключение идёт сейчас, или она последняя из удерживаемых): система от него
+        // отказалась, и закрыть штатно лучше, чем ждать, пока процесс снимут. Любой другой
+        // активации просто завершаем её отсрочку — у отменённой задачи на это пять секунд.
+        // Решение и снятие — одним шагом под замком: две отмены разом иначе обе увидели бы
+        // «есть ещё одна» и оставили бы поднятый туннель без единой отсрочки.
+        private static void OnCanceled(Activation a, BackgroundTaskCancellationReason reason)
         {
             bool processEnds = reason == BackgroundTaskCancellationReason.Terminating
                             || reason == BackgroundTaskCancellationReason.LoggingOff
                             || reason == BackgroundTaskCancellationReason.ServicingUpdate
                             || reason == BackgroundTaskCancellationReason.Uninstall;
 
-            int others;
-            lock (_gate) others = _held.Count - (activation.Released ? 0 : 1);
+            bool sessionLive = SessionLive();
+            int gen = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration);
 
-            FileLog.Important($"[BG TASK] Отмена задачи системой, причина: {reason} (активация #{activation.Number}, других удерживается: {others})");
-
-            if (!processEnds && others > 0)
+            bool carriesSession, releasedNow = false, wasReleased;
+            int held;
+            lock (_gate)
             {
-                Release(activation);
-                FileLog.Important($"[BG TASK] Отменена только активация #{activation.Number} — её отсрочку завершил, туннель и процесс не трогаю.");
+                wasReleased = a.Released;
+                carriesSession = sessionLive && !wasReleased
+                                 && ((gen != 0 && a.ConnectGen == gen) || _held.Count <= 1);
+
+                if (!processEnds && !carriesSession && !wasReleased)
+                {
+                    a.Released = true;
+                    _held.Remove(a);
+                    releasedNow = true;
+                }
+                held = _held.Count;
+            }
+
+            FileLog.Important($"[BG TASK] Отмена задачи системой, причина: {reason} (активация #{a.Number}"
+                              + (carriesSession ? ", на ней нынешний сеанс" : "")
+                              + $"; удерживается: {held}).");
+
+            if (!processEnds && !carriesSession)
+            {
+                if (releasedNow)
+                {
+                    try { a.Deferral.Complete(); } catch { }
+                    FileLog.Important($"[BG TASK] Активация #{a.Number} сеанс не держит — завершил только её отсрочку, туннель не трогаю.");
+                }
                 return;
             }
 
-            // Раньше сюда передавался null, и канал оставался нетронутым: система узнавала
-            // о конце сеанса только по смерти процесса. Останавливаем канал текущего сеанса.
-            try { _plugin.Disconnect(_plugin.CurrentChannel); }
-            catch (Exception ex) { FileLog.Important($"[BG TASK] Disconnect при отмене не удался: {ex.Message}"); }
-            RequestExit("отмена системой");
-        }
-
-        // Завершить отсрочку одной активации. Повторный вызов ничего не делает.
-        private static void Release(Activation activation)
-        {
-            lock (_gate)
+            // Канал останавливаем, только если есть что останавливать: в процессе без сеанса
+            // этот вызов лишь затирал запись о последнем сеансе пустой «down, sid=0».
+            if (sessionLive)
             {
-                if (activation.Released) return;
-                activation.Released = true;
-                _held.Remove(activation);
+                try { _plugin.Disconnect(_plugin.CurrentChannel); }
+                catch (Exception ex) { FileLog.Important($"[BG TASK] Disconnect при отмене не удался: {ex.Message}"); }
             }
-            try { activation.Deferral.Complete(); } catch { }
+            RequestRelease("отмена системой");
         }
 
         private void OnPluginDisconnected()
         {
-            // Ресурсы плагин к этому моменту уже освободил сам — остаётся только выход.
-            FileLog.Important("[BG TASK] Плагин сообщил об отключении — прошу выход процесса.");
-            RequestExit("отключение");
+            // Ресурсы плагин к этому моменту уже освободил сам — остаётся отпустить задачу.
+            RequestRelease("отключение");
         }
 
-        // ===================== выход процесса =====================
+        // ===================== когда отпускать задачу =====================
         //
-        // Процесс должен уйти, как только туннеля в нём больше нет: пока он жив, он держит
-        // ресурсы туннеля и plugin.alive, и следующее подключение упиралось в него
-        // (ошибка 691). Но уйти не вовремя ещё хуже — убить подключение, которое система
-        // как раз привела в этот же процесс.
-        //
-        // Прежняя схема (флаг _exiting + номер подключения) имела дыру: второй запрос
-        // выхода в окне ожидания молча отбрасывался, первый потом «отступал» из-за нового
-        // подключения, и выход не назначался уже никогда — процесс оставался висеть без
-        // туннеля. Теперь решение принимается только по состоянию в момент срабатывания:
-        // RequestExit взводит (или перевзводит) один таймер, а таймер выходит, только если
-        // Connect не выполняется, туннель не поднят, новых подключений с момента запроса не
-        // было и последняя активация была больше 2 с назад. Иначе — запись в журнал и
-        // ничего: кто поднимет новый сеанс, тот при его конце и попросит выход снова.
-        // Выход по просьбе сторожа приложения в силе, только пока приложения нет: если за
-        // время ожидания его открыли, процесс остаётся.
-        //
-        // Порядок выхода проверен на телефоне в 1.4.0.2 и не меняется: запись в журнал,
-        // затем Complete() ВСЕХ отсрочек, затем CoreApplication.Exit(). Complete() — это
-        // разрешение системе убить процесс, поэтому оно идёт последним перед выходом:
-        // прежний порядок (сначала Complete, потом ожидание) процесс переживал не всегда,
-        // запись в журнале обрывалась на середине Disconnect.
+        // Сеанс кончился — отсрочки его активаций больше не нужны. Отпустить не вовремя
+        // нельзя: система может привести новое подключение в этот же процесс, и его
+        // отсрочка должна уцелеть. Поэтому решение принимается не в момент просьбы, а по
+        // состоянию через ReleaseDelayMs: RequestRelease взводит (или перевзводит) один
+        // таймер, и таймер отпускает, только если Connect не выполняется, туннель не поднят,
+        // плагин не ждёт отключения профиля, новых подключений с момента просьбы не было и
+        // самой свежей активации больше ActivationSettleMs (её судьбу к этому времени уже
+        // решил SettleActivationAsync). Иначе — запись в журнал и ничего: кто поднимет
+        // новый сеанс, тот при его конце попросит снова.
         //
         // Всё это идёт на потоке таймера, а не на потоке платформы: пока мы держим её
         // вызов, она ждёт его возврата.
 
-        private const int ExitDelayMs = 1250;
-        private const int ActivationQuietMs = 2000;
+        private const int ReleaseDelayMs = 500;
 
-        private static System.Threading.Timer _exitTimer;
-        private static bool _exitPending;     // таймер взведён и ещё не сработал
-        private static bool _exitStarted;     // решение выйти принято, назад дороги нет
-        private static string _exitReason;
-        private static int _exitGeneration;   // номер подключения в момент запроса
-        private static int _exitGuardStreak;  // >0: выход просил сторож приложения, и это его такой выход подряд
+        private static System.Threading.Timer _releaseTimer;
+        private static bool _releasePending;     // таймер взведён и ещё не сработал
+        private static string _releaseReason;
+        private static int _releaseGeneration;   // номер подключения в момент просьбы
 
-        internal static void RequestExit(string reason)
-        {
-            ArmExit(reason, 0);
-        }
-
-        // Последний запрос переписывает прежний целиком: выход, о котором после сторожа
-        // попросил кто-то ещё, от приложения уже не зависит. Сам сторож чужой запрос не
-        // переписывает — иначе тот выход стал бы зависеть от приложения. false — выход не
-        // назначен.
-        private static bool ArmExit(string reason, int guardStreak)
+        internal static void RequestRelease(string reason)
         {
             lock (_gate)
             {
-                if (_exitStarted) return false;
-                if (guardStreak > 0 && _exitPending) return false;
-                _exitReason = reason;
-                _exitGuardStreak = guardStreak;
-                _exitGeneration = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration);
-                _exitPending = true;
+                if (_held.Count == 0) return;   // отпускать нечего
+                _releaseReason = reason;
+                _releaseGeneration = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration);
+                _releasePending = true;
                 try
                 {
-                    if (_exitTimer == null)
-                        _exitTimer = new System.Threading.Timer(_ => OnExitTimer(), null, ExitDelayMs, System.Threading.Timeout.Infinite);
+                    if (_releaseTimer == null)
+                        _releaseTimer = new System.Threading.Timer(_ => OnReleaseTimer(), null, ReleaseDelayMs, System.Threading.Timeout.Infinite);
                     else
-                        _exitTimer.Change(ExitDelayMs, System.Threading.Timeout.Infinite);
+                        _releaseTimer.Change(ReleaseDelayMs, System.Threading.Timeout.Infinite);
                 }
                 catch (Exception ex)
                 {
-                    _exitPending = false;
-                    FileLog.Important($"[BG TASK] Не удалось завести таймер выхода: {ex.Message}");
-                    return false;
+                    _releasePending = false;
+                    FileLog.Important($"[BG TASK] Не удалось завести таймер отпускания: {ex.Message}");
+                    return;
                 }
             }
-            FileLog.Important($"[BG TASK] Запрошен выход ({reason}) — решу через {ExitDelayMs} мс.");
-            return true;
+            FileLog.Important($"[BG TASK] Сеанса больше нет ({reason}) — отпущу задачу через {ReleaseDelayMs} мс, если не придёт новое подключение.");
         }
 
-        private static void OnExitTimer()
+        private static void OnReleaseTimer()
         {
             string reason;
             string why = null;
             int recheckMs = 0;
-            int guardStreak = 0;
-            bool guardDropped = false;
-
-            // До замка: это открытие файла, а нужно оно только выходу по просьбе сторожа.
-            // Такой выход в силе, только если приложения точно нет: «проверить не удалось»
-            // сторож и сам за отсутствие не считает.
-            LockState app = System.Threading.Volatile.Read(ref _exitGuardStreak) > 0
-                ? TunnelContract.ProbeLock(TunnelContract.AppLockName)
-                : LockState.Free;
+            Activation[] all = null;
 
             lock (_gate)
             {
-                if (_exitStarted || !_exitPending) return;
-                _exitPending = false;
-                reason = _exitReason;
+                if (!_releasePending) return;
+                _releasePending = false;
+                reason = _releaseReason;
 
-                long sinceActivationMs = (Stopwatch.GetTimestamp() - System.Threading.Interlocked.Read(ref _lastActivationTicks))
-                                         * 1000 / Stopwatch.Frequency;
+                long sinceActivationMs = MsBetween(System.Threading.Interlocked.Read(ref _lastActivationTicks), Stopwatch.GetTimestamp());
 
                 if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectInFlight) > 0)
                     why = "выполняется Connect";
                 else if (_plugin.IsConnected)
                     why = "туннель поднят";
                 else if (_plugin.EndingSession)
-                    // Плагин попросил систему отключить профиль и ждёт её Disconnect: выход
-                    // сейчас оборвал бы это на середине. Когда ожидание кончится, выход
-                    // попросит Disconnect или сборщик простоя.
+                    // Плагин попросил систему отключить профиль и ждёт её Disconnect. Когда
+                    // ожидание кончится, отпустить попросит Disconnect или сборщик простоя.
                     why = "плагин ждёт, пока система отключит профиль";
-                else if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration) != _exitGeneration)
-                    why = "после запроса пришло новое подключение";
-                else if (_exitGuardStreak > 0 && app != LockState.Free)
+                else if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration) != _releaseGeneration)
+                    why = "после просьбы пришло новое подключение";
+                else if (sinceActivationMs < ActivationSettleMs)
                 {
-                    why = app == LockState.Held ? "приложение снова отвечает" : "приложение проверить не удалось";
-                    guardDropped = true;
-                }
-                else if (sinceActivationMs < ActivationQuietMs)
-                {
-                    // Система только что подняла нас новым событием; его Connect, возможно,
-                    // ещё не успел начаться. Но и бросать запрос нельзя: отключение само
-                    // приходит активацией, и тогда этот случай — правило, а не исключение.
-                    // Проверяем ещё раз, когда окно в 2 с закроется. Номер подключения
-                    // остаётся прежним, так что пришедший за это время Connect выход отменит.
+                    // Система только что прислала новое событие; его Connect, возможно, ещё
+                    // не начался. Проверяем снова, когда срок активации выйдет. В пределах
+                    // [100, срок + 100] мс, что бы ни показал счёт.
                     why = $"последняя активация {sinceActivationMs} мс назад";
-                    // В пределах [100, 2100] мс, что бы ни показал счёт: перепроверка не должна
-                    // откладывать выход дольше одного окна.
-                    long wait = ActivationQuietMs - Math.Max(0, sinceActivationMs) + 100;
-                    recheckMs = (int)Math.Max(100, Math.Min(ActivationQuietMs + 100, wait));
+                    long wait = ActivationSettleMs - Math.Max(0, sinceActivationMs) + 100;
+                    recheckMs = (int)Math.Max(100, Math.Min(ActivationSettleMs + 100, wait));
                     try
                     {
-                        _exitTimer.Change(recheckMs, System.Threading.Timeout.Infinite);
-                        _exitPending = true;
+                        _releaseTimer.Change(recheckMs, System.Threading.Timeout.Infinite);
+                        _releasePending = true;
                     }
                     catch { recheckMs = 0; }
                 }
                 else
                 {
-                    _exitStarted = true;
-                    guardStreak = _exitGuardStreak;
+                    all = _held.ToArray();
+                    _held.Clear();
+                    foreach (var a in all) a.Released = true;
                 }
             }
 
             if (why != null)
             {
-                // Сторож должен узнать, что его просьбу сняли: приложение могло появиться и
-                // исчезнуть между его тиками, и счёт «приложения нет» шёл бы дальше.
-                if (guardDropped) System.Threading.Interlocked.Exchange(ref _guardExitDropped, 1);
-
-                FileLog.Important($"[BG TASK] выход отложен: {why} ({reason})."
+                FileLog.Important($"[BG TASK] задачу пока не отпускаю: {why} ({reason})."
                                   + (recheckMs > 0 ? $" Проверю снова через {recheckMs} мс." : ""));
                 return;
             }
 
-            // Отметка для следующего процесса — в самый момент выхода, а не при просьбе:
-            // просьбу могли отложить, и отметка осталась бы от выхода, которого не было.
-            if (guardStreak > 0) TunnelContract.MarkGuardExit(guardStreak);
-
-            try { FileLog.Important($"[BG TASK] TearDown: отпускаю задачу и выхожу ({reason})."); } catch { }
-
-            CompleteAllDeferrals();
-
-            try { Windows.ApplicationModel.Core.CoreApplication.Exit(); }
-            catch (Exception ex)
+            // Complete() — разрешение системе снять задачу; чужой код под замком не зовём.
+            foreach (var a in all)
             {
-                try { FileLog.Important($"[BG TASK] CoreApplication.Exit не удался: {ex.Message}"); } catch { }
+                try { a.Deferral.Complete(); } catch { }
             }
+            if (all.Length > 0)
+                FileLog.Important($"[BG TASK] Задачу отпустил ({reason}): завершено отсрочек — {all.Length}. Дальше процессом распоряжается система.");
         }
 
         // ===================== сборщик простоя =====================
         //
-        // Подстраховка правила выхода: если процесс остался без туннеля, а выход так никто
-        // и не попросил (или запрос отложили, а нового повода не нашлось), раз в секунду
-        // смотрим на состояние и после трёх пустых тиков подряд просим выход сами.
+        // Подстраховка правила отпускания: если процесс остался без туннеля, а отпустить
+        // задачу так никто и не попросил (или просьбу отложили, а нового повода не нашлось),
+        // раз в секунду смотрим на состояние и после трёх пустых тиков подряд просим сами.
         //
-        // Только после хотя бы одного завершённого Connect: до него процесс только что
-        // поднят системой ради подключения, которое вот-вот придёт, и «простой» в это
-        // время — не повод выходить.
+        // Только после хотя бы одного завершённого Connect и только пока удерживается
+        // активация, принёсшая подключение: судьбу активаций без подключения решает
+        // SettleActivationAsync, и те, что он оставил из-за защиты от круга, сборщик не
+        // трогает — иначе он сам замкнул бы этот круг.
 
         private const int ReaperPeriodMs = 1000;
         private const int ReaperIdleTicks = 3;
@@ -410,7 +513,7 @@ namespace VlessVpnTask
 
             lock (_gate)
             {
-                bool idle = !_exitStarted && !_exitPending
+                bool idle = AnyOwnerHeldLocked() && !_releasePending
                             && System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectInFlight) == 0
                             && !_plugin.IsConnected
                             && !_plugin.EndingSession;
@@ -419,58 +522,42 @@ namespace VlessVpnTask
                 _idleTicks = 0;
             }
 
-            RequestExit("простой");
+            RequestRelease("простой");
         }
 
         // ===================== сторож приложения =====================
         //
-        // Процесс туннеля не живёт без приложения. Раз в пять секунд смотрим на app.alive —
-        // замок, который приложение держит всю свою жизнь, — и если он свободен
-        // AppGuardGraceMs подряд, уходим: поднятый туннель завершаем через систему, как при
-        // закрытии приложения, а процесс без туннеля просто выходит.
+        // Туннель не живёт без приложения. Раз в пять секунд смотрим на app.alive — замок,
+        // который приложение держит всю свою жизнь, — и если при поднятом туннеле он
+        // свободен AppGuardGraceMs подряд, завершаем сеанс через систему, как при закрытии
+        // приложения.
         //
         // «Ответ» приложения — именно замок, а не обмен сообщениями. Свёрнутое приложение
         // W10M замораживает: отвечать оно не может, а замок держит. С настоящим опросом
         // туннель гас бы через полминуты после перехода в браузер.
         //
-        // До сторожа без приложения оставались жить:
-        //  - процесс, поднятый системой без подключения (она делает это после каждого
-        //    сеанса): сборщик простоя начинает работать только после первого Connect, и
-        //    такой процесс висел часами — 13 октября девять часов подряд;
-        //  - туннель, при котором приложения не было с самого начала (подняли из настроек
-        //    системы; приложение выгрузили, пока туннель поднимался): наблюдение в плагине
-        //    взводится, только увидев приложение живым.
-        // Закрытие приложения при поднятом туннеле по-прежнему ловит наблюдение в плагине,
-        // за 2 с; сторож — общая страховка с отсрочкой, за которую перезапущенное
-        // приложение успевает вернуться.
+        // Закрытие приложения, которое наблюдение в плагине видело живым, ловит оно само,
+        // за 2 с. Сторож закрывает остальное: туннель, при котором приложения не было с
+        // самого начала (подняли из настроек системы; приложение выгрузили, пока туннель
+        // поднимался). Отсрочка считается от конца Connect — за неё перезапущенное
+        // приложение успевает вернуться и подхватить туннель.
         //
-        // Система сама поднимает процесс заново, обычно через доли секунды после его
-        // смерти: с 9 по 14 октября — после каждого из четырёх процессов, в которых был
-        // сеанс. Если она делает так и после выхода сторожа, выходить снова и снова незачем
-        // и вредно: каждый выход — окно, в которое подключение попадёт в умирающий процесс.
-        // Поэтому свой выход сторож отмечает в настройках, и следующий процесс продолжает
-        // счёт выходов подряд. Обнуляют счёт только настоящие события: появилось приложение
-        // или пришло подключение. После AppGuardRespawnLimit выходов подряд процесс без
-        // туннеля сторож больше не гасит — до такого события. Срока давности у счёта нет:
-        // поднимай система процесс не сразу, а через минуту, круг «выход — подъём» был бы
-        // тем же самым. Туннель без приложения сторож завершает всегда.
+        // Процесс без туннеля сторож не трогает. В 1.4.0.8 он заставлял такой процесс
+        // выйти, и это оказалось вредно: выход не убивает процесс, а оставляет его висеть с
+        // plugin.alive в руках (см. шапку раздела об активациях). Процесс без сеанса теперь
+        // просто ничего не держит.
 
         private const int AppGuardPeriodMs = 5000;
         private const int AppGuardGraceMs = 30000;
         private const int AppGuardRefireMs = 15000;
-        private const int AppGuardRespawnLimit = 2;
 
         private static System.Threading.Timer _appGuard;
         private static int _appGuardBusy;
-        private static int _guardExitDropped;   // 0/1: правило выхода сняло просьбу сторожа
 
-        // Дальше — только из тика сторожа (и из StartAppGuard до первого тика).
+        // Дальше — только из тика сторожа.
         private static readonly Stopwatch _noApp = new Stopwatch();            // сколько подряд приложения нет
         private static readonly Stopwatch _sinceGuardActed = new Stopwatch();  // чтобы не повторять просьбу каждый тик
         private static LockState _guardLastSeen = LockState.Unknown;
-        private static int _guardStreak;     // выходов сторожа подряд перед этим процессом
-        private static bool _guardGaveUp;
-        private static bool _guardMarkCleared;
         private static int _guardSeenGen;    // подключение, которое сторож уже учёл
 
         private static void StartAppGuard()
@@ -478,12 +565,6 @@ namespace VlessVpnTask
             lock (_gate)
             {
                 if (_appGuard != null) return;
-
-                long agoMs;
-                _guardStreak = TunnelContract.ReadGuardExitStreak(out agoMs);
-                if (_guardStreak > 0)
-                    FileLog.Important($"[APP GUARD] Перед этим процессом сторож выходил подряд {_guardStreak} раз(а), последний — {agoMs} мс назад.");
-
                 try { _appGuard = new System.Threading.Timer(_ => AppGuardTick(), null, 0, AppGuardPeriodMs); }
                 catch (Exception ex) { FileLog.Important($"[APP GUARD] Не удалось завести сторожа: {ex.Message}"); }
             }
@@ -494,22 +575,14 @@ namespace VlessVpnTask
             if (System.Threading.Interlocked.Exchange(ref _appGuardBusy, 1) == 1) return;
             try
             {
-                // Подключение в этом процессе — настоящее событие: подъёмы вхолостую кончились,
-                // а отсрочка для его туннеля считается заново, от конца Connect. Иначе она шла
-                // бы от первого тика процесса: Connect из настроек длиной 20 с оставлял бы
-                // туннелю десять секунд, а в процессе, простоявшем без приложения час, туннель
-                // гас бы на первом же тике после подъёма.
+                // Отсрочка для туннеля считается от конца его Connect, а не от первого тика
+                // процесса: иначе Connect из настроек длиной 20 с оставлял бы туннелю десять
+                // секунд, а в процессе, простоявшем без приложения час, туннель гас бы на
+                // первом же тике после подъёма.
                 int gen = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectGeneration);
                 bool connecting = System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectInFlight) > 0;
                 bool newConnect = connecting || gen != _guardSeenGen;
-                if (newConnect)
-                {
-                    _guardSeenGen = gen;
-                    ResetGuardStreak();
-                }
-
-                // Правило выхода сняло просьбу сторожа: приложение было на месте.
-                if (System.Threading.Interlocked.Exchange(ref _guardExitDropped, 0) == 1) _noApp.Reset();
+                if (newConnect) _guardSeenGen = gen;
 
                 var app = TunnelContract.ProbeLock(TunnelContract.AppLockName);
                 if (app != LockState.Free)
@@ -521,7 +594,6 @@ namespace VlessVpnTask
                     {
                         if (_guardLastSeen != LockState.Held) FileLog.Important("[APP GUARD] Приложение отвечает.");
                         _guardLastSeen = LockState.Held;
-                        ResetGuardStreak();
                     }
                     return;
                 }
@@ -529,46 +601,23 @@ namespace VlessVpnTask
                 if (_guardLastSeen != LockState.Free)
                 {
                     _guardLastSeen = LockState.Free;
-                    FileLog.Important($"[APP GUARD] Приложение не отвечает — жду его {AppGuardGraceMs / 1000} с.");
+                    FileLog.Important("[APP GUARD] Приложение не отвечает.");
                 }
                 if (newConnect || !_noApp.IsRunning) _noApp.Restart();
 
-                // Connect на стеке — его исход разберёт следующий тик.
-                if (connecting) return;
+                // Connect на стеке — его исход разберёт следующий тик. Без туннеля сторожу
+                // делать нечего.
+                if (connecting || !_plugin.IsConnected) return;
 
                 long ms = _noApp.ElapsedMilliseconds;
                 if (ms < AppGuardGraceMs) return;
                 if (_sinceGuardActed.IsRunning && _sinceGuardActed.ElapsedMilliseconds < AppGuardRefireMs) return;
+                if (_plugin.EndingSession) return;
 
-                if (_plugin.IsConnected)
-                {
-                    if (_plugin.EndingSession) return;
-                    _sinceGuardActed.Restart();
-                    FileLog.Important($"[APP GUARD] Туннель поднят, а приложение не отвечает уже {ms / 1000} с — прошу систему отключить профиль.");
-                    try { _plugin.EndSessionFromPlugin("приложение не отвечает", true); }
-                    catch (Exception ex) { FileLog.Important($"[APP GUARD] Завершить сеанс не удалось: {ex.Message}"); }
-                    return;
-                }
-
-                lock (_gate)
-                {
-                    // Выход уже назначен кем-то ещё — его правило разберётся само.
-                    if (_exitStarted || _exitPending) return;
-                }
-
-                if (_guardStreak >= AppGuardRespawnLimit)
-                {
-                    if (!_guardGaveUp)
-                    {
-                        _guardGaveUp = true;
-                        FileLog.Important($"[APP GUARD] Приложение не отвечает уже {ms / 1000} с, но система поднимает процесс после каждого выхода сторожа (подряд: {_guardStreak}) — больше не выхожу, жду приложение или подключение.");
-                    }
-                    return;
-                }
-
-                if (!ArmExit("приложение не отвечает", _guardStreak + 1)) return;
                 _sinceGuardActed.Restart();
-                FileLog.Important($"[APP GUARD] Приложение не отвечает уже {ms / 1000} с, туннеля нет — попросил выход.");
+                FileLog.Important($"[APP GUARD] Туннель поднят, а приложение не отвечает уже {ms / 1000} с — прошу систему отключить профиль.");
+                try { _plugin.EndSessionFromPlugin("приложение не отвечает", true); }
+                catch (Exception ex) { FileLog.Important($"[APP GUARD] Завершить сеанс не удалось: {ex.Message}"); }
             }
             catch (Exception ex)
             {
@@ -580,28 +629,21 @@ namespace VlessVpnTask
             }
         }
 
-        // Настоящее событие — приложение или подключение. Отметку в настройках снимаем один
-        // раз на процесс: снова её может записать только выход этого же процесса.
-        private static void ResetGuardStreak()
-        {
-            _guardStreak = 0;
-            _guardGaveUp = false;
-            if (_guardMarkCleared) return;
-            _guardMarkCleared = true;
-            TunnelContract.ClearGuardExits();
-        }
-
         // ===================== plugin.alive: процесс туннеля жив =====================
         //
         // Приложение не может спросить у системы, жив ли процесс туннеля: статус профиля
         // говорит «отключено» раньше, чем процесс на самом деле уходит (7 октября — на
-        // 4.4 с, а в худшем случае на минуту). Подключение, набранное в это окно, попадало
-        // в умирающий процесс. Поэтому процесс держит plugin.alive монопольно открытым всю
-        // свою жизнь и НИКОГДА не закрывает его сам: освободить файл может только смерть
-        // процесса. «Свободен» для приложения значит ровно «процесса больше нет».
+        // 4.4 с, а в худшем случае на минуту). Поэтому процесс держит plugin.alive
+        // монопольно открытым всю свою жизнь и НИКОГДА не закрывает его сам: освободить
+        // файл может только смерть процесса. «Свободен» для приложения значит ровно
+        // «процесса больше нет». Обратное неверно: процесс без сеанса может жить, сколько
+        // решит система, и замок при этом занят — о туннеле приложение судит по записи
+        // сеанса, а не по одному замку.
         //
         // С первого раза файл может не открыться: его как раз проверяет приложение, или
-        // ещё жив прежний процесс туннеля. Тогда повторяем каждые 500 мс, пока не займём.
+        // ещё жив прежний процесс туннеля. Десять секунд повторяем каждые 500 мс, дальше —
+        // раз в пять секунд: 14 октября второй процесс пробовал занять замок, который
+        // держал первый, дважды в секунду больше восьми минут.
 
         private static readonly object _lockGate = new object();
         internal static bool HoldsPluginLock => _pluginLock != null;
@@ -610,6 +652,9 @@ namespace VlessVpnTask
         private static int _lockAttempts;
 
         private const int LockRetryMs = 500;
+        private const int LockRetrySlowMs = 5000;
+        private const int LockFastAttempts = 20;
+        private const int LockSlowLogEvery = 60;   // при редких попытках — строка раз в пять минут
 
         private static void HoldPluginLock()
         {
@@ -630,9 +675,16 @@ namespace VlessVpnTask
             lock (_lockGate)
             {
                 if (_pluginLock != null) return;
-                if (!TryTakePluginLock()) return;
-                try { _lockRetry?.Dispose(); } catch { }
-                _lockRetry = null;
+                if (TryTakePluginLock())
+                {
+                    try { _lockRetry?.Dispose(); } catch { }
+                    _lockRetry = null;
+                    return;
+                }
+                if (_lockAttempts == LockFastAttempts)
+                {
+                    try { _lockRetry?.Change(LockRetrySlowMs, LockRetrySlowMs); } catch { }
+                }
             }
         }
 
@@ -653,30 +705,15 @@ namespace VlessVpnTask
                 return true;
             }
 
-            // Первую неудачу пишем сразу, дальше — раз в пять секунд: если файл держит
-            // прежний процесс туннеля, это видно по журналу, но строки не льются потоком.
+            // Строки не должны литься потоком: первая неудача, конец частых попыток и дальше
+            // раз в пять минут.
             if (attempt == 1)
-                FileLog.Important($"[LOCK] plugin.alive занять не удалось — файл держит другой процесс или его проверяет приложение. Повторяю каждые {LockRetryMs} мс.");
-            else if (attempt % 10 == 0)
+                FileLog.Important("[LOCK] plugin.alive занять не удалось — файл держит другой процесс туннеля или его проверяет приложение. Повторяю.");
+            else if (attempt == LockFastAttempts)
+                FileLog.Important($"[LOCK] plugin.alive всё ещё не занят (попытка {attempt}) — дальше пробую раз в {LockRetrySlowMs / 1000} с.");
+            else if (attempt > LockFastAttempts && (attempt - LockFastAttempts) % LockSlowLogEvery == 0)
                 FileLog.Important($"[LOCK] plugin.alive всё ещё не занят (попытка {attempt}).");
             return false;
-        }
-
-        // Complete() — разрешение системе снять задачу. Завершаем все накопленные
-        // отсрочки разом, по одной копии списка: вызывать чужой код под замком незачем.
-        private static void CompleteAllDeferrals()
-        {
-            Activation[] all;
-            lock (_gate)
-            {
-                all = _held.ToArray();
-                _held.Clear();
-                foreach (var a in all) a.Released = true;
-            }
-            foreach (var a in all)
-            {
-                try { a.Deferral.Complete(); } catch { }
-            }
         }
     }
 }
