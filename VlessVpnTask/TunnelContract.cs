@@ -67,6 +67,7 @@ namespace VlessVpnTask
         private const string LockAtKey = "s_LockAt";
         private const string IdleReleasesKey = "s_IdleReleases";
         private const string AppClosingSeqKey = "s_AppClosingSeq";
+        private const string DisconnectSeqKey = "s_DisconnectSeq";
         private const string IpCacheKey = "v_IpCache";
 
         // Кэш адреса до 1.4.0.5: один адрес на всех и имя, для которого он разрешён.
@@ -293,6 +294,28 @@ namespace VlessVpnTask
         public static long ReadEndRequestedAtTicks()
         {
             try { return (Settings[EndRequestedAtKey] as long?) ?? 0; } catch { return 0; }
+        }
+
+        // ===================== «Отключить» в приложении (пишет приложение) =====================
+
+        // Кнопка «Отключить» просит отключить профиль службу VPN, а та доносит Disconnect до
+        // плагина. 14 октября на втором HP после двух часов простоя служба не ответила на
+        // просьбу вовсе («нет ответа» за 8 с), и до плагина её Disconnect так и не дошёл,
+        // хотя туннель работал. Поэтому приложение просит и сам плагин: номер только
+        // растёт, плагин запоминает его в начале сеанса и, увидев рост, завершает сеанс сам.
+        public static void RequestDisconnect()
+        {
+            try { Settings[DisconnectSeqKey] = ((Settings[DisconnectSeqKey] as long?) ?? 0) + 1; }
+            catch { }
+        }
+
+        // Сбой чтения отличим от отсутствия ключа: ноль вместо номера выглядел бы как
+        // перемена, и плагин отключил бы туннель, который никто не отключал.
+        internal static bool TryReadDisconnectSeq(out long seq)
+        {
+            seq = 0;
+            try { seq = (Settings[DisconnectSeqKey] as long?) ?? 0; return true; }
+            catch { return false; }
         }
 
         // ===================== приложение закрывают (пишет приложение) =====================

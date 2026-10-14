@@ -1011,6 +1011,19 @@ namespace VlessVpnTask
         private const int EndProfileTimeoutMs = 8000;
         private const int EndFallbackMs = 6000;
 
+        // «Отключить» в приложении (TunnelContract.RequestDisconnect). Профиль приложение
+        // отключает само, поэтому здесь его не трогаем, а только ждём Disconnect службы VPN
+        // AppDisconnectFallbackMs и, не дождавшись, останавливаем канал сами. Срок короче
+        // обычного: приложение ждёт конца сеанса 8 с, и пользователь смотрит на кнопку.
+        private const int AppDisconnectFallbackMs = 3000;
+        private volatile bool _endForAppRequest;
+
+        internal void EndSessionForAppRequest()
+        {
+            _endForAppRequest = true;
+            EndSessionFromPlugin("«Отключить» в приложении");
+        }
+
         private int _endingSession;                        // 0/1: идёт EndSessionFromPlugin
         private volatile TaskCompletionSource<bool> _endSignal;   // взводит Disconnect
 
@@ -1110,12 +1123,20 @@ namespace VlessVpnTask
                     // успел записать о себе connecting или up.
                     if (round > 1) PublishEnding(reason);
 
-                    try { await DisconnectOwnProfilesAsync(); }
-                    catch (Exception ex) { FileLog.Important($"[END] Отключение профилей не удалось: {ex.Message}"); }
+                    // По просьбе приложения профиль оно отключает само — второй такой вызов из
+                    // плагина повис бы на той же службе VPN.
+                    bool appAsked = round == 1 && _endForAppRequest;
+                    _endForAppRequest = false;
+                    if (!appAsked)
+                    {
+                        try { await DisconnectOwnProfilesAsync(); }
+                        catch (Exception ex) { FileLog.Important($"[END] Отключение профилей не удалось: {ex.Message}"); }
+                    }
 
                     TunnelContract.MarkEndRequested();
 
-                    if (await Task.WhenAny(signal.Task, Task.Delay(EndFallbackMs)) == signal.Task)
+                    int fallbackMs = appAsked ? AppDisconnectFallbackMs : EndFallbackMs;
+                    if (await Task.WhenAny(signal.Task, Task.Delay(fallbackMs)) == signal.Task)
                     {
                         // Disconnect системы закрывает тот сеанс, что идёт сейчас, каким бы ни
                         // был его номер.
@@ -1126,7 +1147,7 @@ namespace VlessVpnTask
 
                     if (System.Threading.Volatile.Read(ref ConnectGeneration) == gen)
                     {
-                        FileLog.Important($"[END] fallback: система не прислала Disconnect за {EndFallbackMs / 1000} с — останавливаю канал сам");
+                        FileLog.Important($"[END] fallback: система не прислала Disconnect за {fallbackMs / 1000} с — останавливаю канал сам");
                         // Отметку обновляем: на остановку канала система может ответить новым
                         // набором, и защита от воскрешения должна считать время от этого момента,
                         // а не от просьбы, сделанной до 14 с назад.
@@ -1744,6 +1765,9 @@ namespace VlessVpnTask
         // -1 — в начале сеанса не прочитался: точкой отсчёта станет первое удачное чтение.
         private long _appClosingBaseline = -1;
 
+        // То же для «Отключить» в приложении (TunnelContract.RequestDisconnect).
+        private long _disconnectBaseline = -1;
+
         // В начале Connect. Холодный старт начинает наблюдение с чистого листа; взвод будет
         // только после подъёма. Что видно о приложении сейчас, пишем в журнал: по нему
         // отличают закрытие во время подключения от закрытия после.
@@ -1754,6 +1778,8 @@ namespace VlessVpnTask
                 _appSeenAlive = false;
                 long closingNow;
                 _appClosingBaseline = TunnelContract.TryReadAppClosingSeq(out closingNow) ? closingNow : -1;
+                long disconnectNow;
+                _disconnectBaseline = TunnelContract.TryReadDisconnectSeq(out disconnectNow) ? disconnectNow : -1;
             }
             var app = TunnelContract.ProbeLock(TunnelContract.AppLockName);
             string seen = app == LockState.Held ? "открыто" : app == LockState.Free ? "не запущено" : "не видно";
@@ -1787,6 +1813,21 @@ namespace VlessVpnTask
             if (System.Threading.Interlocked.Exchange(ref _appWatchBusy, 1) == 1) return;
             try
             {
+                // Пользователь нажал «Отключить». Служба VPN может не донести своё Disconnect
+                // (14 октября, второй HP), поэтому сеанс завершаем и отсюда.
+                long disc;
+                bool discRead = TunnelContract.TryReadDisconnectSeq(out disc);
+                if (discRead && _disconnectBaseline < 0) _disconnectBaseline = disc;
+                if (discRead && disc > _disconnectBaseline)
+                {
+                    _disconnectBaseline = disc;
+                    FileLog.Important($"[APP WATCH] Приложение просит отключиться — жду Disconnect службы VPN {AppDisconnectFallbackMs / 1000} с, потом остановлю канал сам");
+                    StopAppWatch();
+                    try { EndSessionForAppRequest(); }
+                    catch (Exception ex) { FileLog.Important($"[APP WATCH] Отключение не удалось: {ex.Message}"); }
+                    return;
+                }
+
                 // Приложение само сказало, что его закрывают. Замок при этом может оставаться
                 // занятым: процесс закрытого приложения система снимает не сразу.
                 // Сигнал — только рост номера; несчитавшийся номер пропускаем.

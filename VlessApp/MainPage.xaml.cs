@@ -1076,12 +1076,22 @@ namespace VlessApp
                 ShowProgress("Отключение...", "ОТКЛЮЧЕНИЕ…");
                 AppLog.Section("ОТКЛЮЧЕНИЕ");
 
-                await _vpnManager.DisconnectOwnProfilesAsync();
+                // Просим и службу VPN, и сам плагин. 14 октября на втором HP после двух часов
+                // простоя служба на просьбу отключить профиль не ответила за 8 с, её
+                // Disconnect до плагина не дошёл, и кнопка кончилась диалогом «туннель не
+                // отключился». Плагин, получив просьбу, ждёт Disconnect службы 3 с и иначе
+                // останавливает канал сам. Ответа службы не ждём перед ожиданием конца сеанса:
+                // если она зависла, сеанс к этому времени уже кончится усилиями плагина.
+                VlessVpnTask.TunnelContract.RequestDisconnect();
+                var askSystem = _vpnManager.DisconnectOwnProfilesAsync();
 
                 bool released = await TunnelClient.WaitSessionInactiveAsync(DisconnectWait, s =>
                                     ShowProgress($"Отключение... {s} с", $"ОТКЛЮЧЕНИЕ… {s} С"),
                                     ObserveAdapterForAsync)
                                 && await WaitReleasedByProfileStateAsync();
+
+                // Ответ службы дожидаемся для журнала: каждый вызов у неё и так ограничен 8 с.
+                try { await askSystem; } catch { }
 
                 if (released)
                 {
