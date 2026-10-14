@@ -139,6 +139,12 @@ namespace VlessApp
         // Одна кисть на все акцентные элементы вместо шести одинаковых.
         private static readonly Brush AccentBrush = new SolidColorBrush(Color.FromArgb(255, 56, 189, 248));
 
+        // Вид кнопки и колец в покое — те же цвета, что в разметке (MainPage.xaml). К ним
+        // приложение возвращается после отключения.
+        private static readonly Brush IdleBrush = new SolidColorBrush(Color.FromArgb(255, 0x25, 0x63, 0xEB));
+        private static readonly Brush IdleTextBrush = new SolidColorBrush(Color.FromArgb(255, 0x9C, 0xA3, 0xAF));
+        private static readonly Brush IdleIconBrush = new SolidColorBrush(Color.FromArgb(255, 255, 255, 255));
+
         private VpnManager _vpnManager = new VpnManager();
         private List<VlessProfile> _allProfiles = new List<VlessProfile>();
         private ObservableCollection<ProfileGroup> _groupedProfiles = new ObservableCollection<ProfileGroup>();
@@ -153,7 +159,7 @@ namespace VlessApp
 
         // Идёт поток кнопки питания (подключение, отключение) или сверка при запуске.
         // Пока он идёт, повторные нажатия не принимаются, а опрос состояния не трогает
-        // интерфейс и не закрывает приложение посреди потока.
+        // интерфейс посреди потока.
         private bool _flowBusy = false;
 
         // Последнее, что видели опрос или сверка при запуске о процессе туннеля. Строка
@@ -402,8 +408,9 @@ namespace VlessApp
 
         // Подтверждает ли адаптер запись «up» для экрана. Адаптер есть — да. Пропал недавно
         // (меньше AdapterGrace) — да, только если туннель уже показан подключённым: один
-        // пропущенный ответ не должен закрывать приложение (переход «подключён → отключён»
-        // закрывает его). Свежую запись «up» без адаптера подключённой не показываем.
+        // пропущенный ответ не должен сбрасывать подключённый вид (переход «подключён →
+        // отключён» возвращает приложение в исходный вид). Свежую запись «up» без адаптера
+        // подключённой не показываем.
         private bool UpCountsAsConnected(TimeSpan missing)
         {
             if (missing == TimeSpan.Zero) return true;
@@ -543,7 +550,7 @@ namespace VlessApp
         private async void StatusTimer_Tick(object sender, object e)
         {
             // Во время потока кнопки интерфейс принадлежит ему. Опрос, увидевший посреди
-            // подключения «Отключён», закрыл бы приложение, не дав потоку закончиться.
+            // подключения «Отключён», сбросил бы интерфейс, не дав потоку закончиться.
             if (_isCheckingStatus || _flowBusy) return;
             _isCheckingStatus = true;
             try
@@ -682,8 +689,9 @@ namespace VlessApp
                                 : missing.Value < TunnelClient.AdapterGrace ? ", адаптер только что пропал"
                                 : ", адаптера нет"));
 
-                // Сеанса нет — отложенный выбор можно писать. До ApplyVpnStatus: при переходе
-                // «подключён → отключён» оно закрывает приложение.
+                // Сеанса нет — отложенный выбор можно писать. До ApplyVpnStatus: выбранный во
+                // время сеанса сервер должен стать настройками туннеля раньше, чем приложение
+                // вернётся в исходный вид и пользователь нажмёт «Подключить».
                 if (status == VpnManagementConnectionStatus.Disconnected) ApplyPendingSelection("туннель отключён");
 
                 ApplyVpnStatus(status, TunnelDisplayName(state), state != null ? state.Host : null);
@@ -730,13 +738,10 @@ namespace VlessApp
                 VlessVpnTask.LiveTile.ShowDisconnected();
                 RefreshTransportWarning(false);
 
-                // Если профиль не найден в ОС и мы были подключены — сбрасываем кэш и перезапускаемся.
-                // В штатном отключенном состоянии не сбрасываем кэш каждую секунду, чтобы не вызывать повторный поиск.
-                if (_isConnected)
-                {
-                    _cachedProfile = null;
-                    HardResetMainPage();
-                }
+                // Если профиль не найден в ОС и мы были подключены — сбрасываем кэш и
+                // возвращаем исходный вид. В штатном отключенном состоянии не сбрасываем кэш
+                // каждую секунду, чтобы не вызывать повторный поиск.
+                if (_isConnected) ShowDisconnected("своего профиля VPN в системе больше нет");
             }
         }
 
@@ -790,13 +795,11 @@ namespace VlessApp
                 // и плитка осталась бы висеть «подключено».
                 VlessVpnTask.LiveTile.ShowDisconnected();
 
-                // Пользователь ждёт, что приложение закрывается, когда VPN выключен — и
-                // кнопкой, и из настроек системы. По замку это переход «туннель работал →
-                // процесса туннеля больше нет», а не мелькнувшее состояние профиля.
+                // Туннель работал и кончился — неважно, кнопкой, из настроек системы или сам.
+                // Приложение остаётся открытым и возвращается в исходный вид.
                 if (_isConnected)
                 {
-                    AppLog.W("[ТУННЕЛЬ] туннель отключён — закрываю приложение");
-                    HardResetMainPage();
+                    ShowDisconnected("туннель отключён");
                 }
                 else
                 {
@@ -885,19 +888,40 @@ namespace VlessApp
             }
         }
 
-        private void HardResetMainPage()
+        // Туннель отключён — приложение возвращается в исходный вид и остаётся открытым:
+        // можно сразу выбрать другой сервер и подключиться. До 1.5.0.1 здесь оно закрывалось
+        // (Application.Exit), и после каждого отключения его запускали заново. Перезапуск
+        // был нужен, пока процесс прошлого сеанса держал свои задачи и новое подключение
+        // упиралось в него (ошибка 691). С 1.4.0.9 процесс туннеля после сеанса ничего не
+        // держит, и подключение вскоре после отключения проходит (телефон, 14 октября).
+        private void ShowDisconnected(string why)
         {
-            System.Diagnostics.Debug.WriteLine("[HARD RESET] Полное закрытие для очистки ресурсов...");
-            _timer?.Stop();
-            _statusTimer?.Stop();
+            AppLog.W("[ТУННЕЛЬ] " + why + " — приложение остаётся открытым, можно выбрать другой сервер");
 
-            try
-            {
-                Application.Current.Resuming -= Current_Resuming;
-            }
-            catch { }
+            _isConnected = false;
+            _timer.Stop();
+            _activeTime = TimeSpan.Zero;
+            _cachedProfile = null;
 
-            Application.Current.Exit();
+            GlowRing1.BorderBrush = IdleBrush;
+            GlowRing1.Opacity = 0.1;
+            GlowRing2.BorderBrush = IdleBrush;
+            GlowRing2.Opacity = 0.25;
+            PowerIcon.Foreground = IdleIconBrush;
+
+            TimeText.Visibility = Visibility.Collapsed;
+            TimeText.Text = "00:00:00";
+            TimeText.Foreground = IdleBrush;
+
+            ConnectBtnText.Foreground = IdleTextBrush;
+            ConnectBtn.BorderBrush = IdleBrush;
+            ConnectBtn.Background = this.Resources["ButtonGlowDisconnected"] as Brush;
+
+            StatusText.Text = _selectedProfile != null ? $"Выбран: {_selectedProfile.Name}" : "Отключено";
+            CheckConnectionText.Text = "Проверить текущее подключение";
+            RefreshTransportWarning(false);
+            VlessVpnTask.LiveTile.ShowDisconnected();
+            RestoreConnectBtnText();
         }
 
         // Кнопка питания. 7 октября три нажатия за пять секунд дали три параллельных потока
@@ -1056,10 +1080,10 @@ namespace VlessApp
                 if (released)
                 {
                     // Самый частый путь к отложенному выбору: выбрал сервер во время сеанса,
-                    // отключился кнопкой. Опрос сюда не доходит — приложение закроется сразу.
+                    // отключился кнопкой. Опрос во время потока молчит, поэтому и выбор, и
+                    // исходный вид — здесь, сразу.
                     ApplyPendingSelection("после отключения");
-                    AppLog.W("  туннель отпущен, закрываю приложение");
-                    HardResetMainPage();
+                    ShowDisconnected("туннель отпущен после «Отключить»");
                     return;
                 }
 
@@ -1513,7 +1537,7 @@ namespace VlessApp
         // говорила только скрытая строка состояния, а кнопка молча возвращала «ПОДКЛЮЧЕН»,
         // и её жали снова. Сделать тут пользователь может одно — отключить VPN в настройках
         // системы; туда и предлагаем перейти. Если процесс уйдёт, пока диалог открыт,
-        // приложение закроется по опросу сразу после него, как обычно.
+        // опрос сразу после него вернёт приложение в исходный вид, как обычно.
         private async Task ShowNotReleasedDialogAsync()
         {
             var choice = await ShowFlowDialogAsync(new ContentDialog
@@ -2193,6 +2217,11 @@ namespace VlessApp
             {
                 ConnectBtnText.Text = backupBtnText;
                 TimeText.Visibility = backupBtnVisibility;
+            }
+            else
+            {
+                // Туннель кончился, пока шла проверка: на кнопке остался бы её результат.
+                RestoreConnectBtnText();
             }
         }
 
