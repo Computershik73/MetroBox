@@ -76,23 +76,6 @@ namespace VlessVpnTask
             }
         }
 
-        // Дождаться, пока очередь уйдёт на диск, но не дольше maxMs. Только перед тем, как
-        // процесс завершит себя сам: иначе последние строки пропали бы вместе с ним.
-        public static void Drain(int maxMs)
-        {
-            var q = _queue;
-            if (q == null) return;
-            try
-            {
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                while (q.Count > 0 && sw.ElapsedMilliseconds < maxMs)
-                    System.Threading.Tasks.Task.Delay(20).Wait();
-                // Последняя пачка могла уйти из очереди, но ещё не лечь в файл.
-                System.Threading.Tasks.Task.Delay(100).Wait();
-            }
-            catch { }
-        }
-
         // НЕ блокирует: только кладёт строку в очередь и возвращается.
         public static void W(string msg)
         {

@@ -1232,12 +1232,6 @@ namespace VlessApp
                     }
                 }
 
-                // Процесс туннеля без дела, оставшийся от прошлого сеанса, система заморозит
-                // вместе с приложением, как только оно уйдёт в настройки VPN, и «Подключить»
-                // упрётся в него: ошибка 691 (телефон, 14 октября, 1.5.0.1). Просим его уйти
-                // и ждём, пока замок освободится, — тогда подключение поднимет свежий.
-                await EnsureNoIdleTunnelProcessAsync();
-
                 // Пишем ровно тот сервер, что проверили в начале, — и только если он
                 // по-прежнему выбран, есть в списке и годится для подключения.
                 //
@@ -1295,34 +1289,6 @@ namespace VlessApp
                 StatusText.Text = "Настройки применены...";
                 await Windows.System.Launcher.LaunchUriAsync(new Uri("ms-settings:network-vpn"));
             }
-        }
-
-        // Сколько ждать, пока процесс туннеля без дела уйдёт. Сам он уходит за секунду после
-        // просьбы; дольше — значит, не ушёл, и настройки открываем как есть.
-        private static readonly TimeSpan IdleProcessGoneWait = TimeSpan.FromSeconds(4);
-
-        private async Task EnsureNoIdleTunnelProcessAsync()
-        {
-            var lockState = TunnelClient.ProbePlugin();
-            if (lockState != VlessVpnTask.LockState.Held) return;
-            var state = VlessVpnTask.TunnelContract.ReadState();
-            if (TunnelClient.IsSessionActive(lockState, state, TunnelClient.LockOwnerPid())) return;
-
-            AppLog.W("  процесс туннеля остался без дела — прошу его уйти, чтобы подключение подняло свежий");
-            VlessVpnTask.TunnelContract.RequestIdleExit();
-            ShowProgress("Готовлю туннель…", "ПОДОЖДИТЕ…");
-
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            while (sw.Elapsed < IdleProcessGoneWait)
-            {
-                await Task.Delay(250);
-                if (TunnelClient.ProbePlugin() == VlessVpnTask.LockState.Free)
-                {
-                    AppLog.W($"  процесс туннеля ушёл за {sw.ElapsedMilliseconds} мс");
-                    return;
-                }
-            }
-            AppLog.W($"  процесс туннеля не ушёл за {(int)IdleProcessGoneWait.TotalSeconds} с — открываю настройки как есть");
         }
 
         // Сколько ждать конца прежнего сеанса перед набором. Идущее подключение флаг отмены

@@ -66,8 +66,6 @@ namespace VlessVpnTask
         private const string LockPidKey = "s_LockPid";
         private const string LockAtKey = "s_LockAt";
         private const string IdleReleasesKey = "s_IdleReleases";
-        private const string IdleExitSeqKey = "s_IdleExitSeq";
-        private const string IdleExitsKey = "s_IdleExits";
         private const string AppClosingSeqKey = "s_AppClosingSeq";
         private const string IpCacheKey = "v_IpCache";
 
@@ -318,38 +316,6 @@ namespace VlessVpnTask
             seq = 0;
             try { seq = (Settings[AppClosingSeqKey] as long?) ?? 0; return true; }
             catch { return false; }
-        }
-
-        // ===================== процесс туннеля без дела уходит (пишут оба) =====================
-
-        // Приложение просит процесс туннеля, оставшийся без сеанса, уйти — перед тем как
-        // открыть настройки VPN для нового подключения. Номер только растёт; процесс
-        // запоминает его при первом чтении и уходит, когда номер вырос.
-        public static void RequestIdleExit()
-        {
-            try { Settings[IdleExitSeqKey] = ((Settings[IdleExitSeqKey] as long?) ?? 0) + 1; }
-            catch { }
-        }
-
-        // Сбой чтения отличим от отсутствия ключа: ноль вместо номера выглядел бы как
-        // перемена и выгнал бы процесс посреди дела.
-        internal static bool TryReadIdleExitSeq(out long seq)
-        {
-            seq = 0;
-            try { seq = (Settings[IdleExitSeqKey] as long?) ?? 0; return true; }
-            catch { return false; }
-        }
-
-        // Сколько раз подряд, без единого Connect, процесс туннеля ушёл сам. По этому счёту
-        // он замечает круг «ушёл — система подняла новый — тот ушёл».
-        internal static int ReadIdleExits()
-        {
-            try { return (Settings[IdleExitsKey] as int?) ?? 0; } catch { return 0; }
-        }
-
-        internal static void WriteIdleExits(int count)
-        {
-            try { Settings[IdleExitsKey] = count; } catch { }
         }
 
         // ===================== активации без подключения (пишет плагин) =====================
