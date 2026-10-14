@@ -8,6 +8,7 @@ using System.Runtime.Serialization.Json;
 using System.Text;
 using System.Threading.Tasks;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.ApplicationModel.ExtendedExecution;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Controls.Primitives;
@@ -204,6 +205,7 @@ namespace VlessApp
             _autoUpdateTimer.Start();
 
             Application.Current.Resuming += Current_Resuming;
+            Application.Current.LeavingBackground += (s, e) => EndDialSession("приложение снова на экране");
 
             Loaded += MainPage_Loaded;
         }
@@ -551,6 +553,9 @@ namespace VlessApp
         {
             // Во время потока кнопки интерфейс принадлежит ему. Опрос, увидевший посреди
             // подключения «Отключён», сбросил бы интерфейс, не дав потоку закончиться.
+            if (_dialSession != null && _dialSessionAge != null && _dialSessionAge.Elapsed > DialSessionMax)
+                EndDialSession($"{(int)DialSessionMax.TotalSeconds} с без подключения");
+
             if (_isCheckingStatus || _flowBusy) return;
             _isCheckingStatus = true;
             try
@@ -752,6 +757,7 @@ namespace VlessApp
 
             if (status == VpnManagementConnectionStatus.Connected)
             {
+                EndDialSession("туннель поднят");
                 if (!_isConnected)
                 {
                     _isConnected = true;
@@ -1285,10 +1291,88 @@ namespace VlessApp
                 int sid = VlessVpnTask.TunnelContract.BeginDial();
                 AppLog.W($"  открываю настройки VPN (sid={sid})");
 
+                // Пока пользователь в настройках, приложение не должно заснуть: иначе
+                // второе подключение за жизнь приложения кончается 691 (см. KeepAwakeWhileDialingAsync).
+                await KeepAwakeWhileDialingAsync();
+
                 IsRedirectingToSettings = true;
                 StatusText.Text = "Настройки применены...";
                 await Windows.System.Launcher.LaunchUriAsync(new Uri("ms-settings:network-vpn"));
             }
+        }
+
+        // ===================== приложение не засыпает, пока набирают VPN =====================
+        //
+        // Процесс туннеля система считает частью приложения: чтобы запустить его, когда
+        // пользователь нажал «Подключить» в настройках VPN, она будит приложение, которое
+        // к этому времени заморожено (в applife.txt — Resuming за 0,2–0,3 с до старта
+        // процесса туннеля, так у каждого удачного подключения 14 октября). Но только у
+        // первого подключения за жизнь приложения. Второе — после «Отключить» без закрытия
+        // приложения (1.5.0.1, 1.5.0.2) — оба раза кончилось 691: система приложение не
+        // будила, до плагина вызов не доходил, а процесс туннеля появлялся, лишь когда
+        // пользователь сам возвращался в приложение. В 1.5.0.0 приложение после отключения
+        // закрывалось, и каждое подключение было первым в новом экземпляре — поэтому там
+        // 691 не было.
+        //
+        // Поэтому на время набора просим у системы продлить работу приложения
+        // (ExtendedExecutionSession): тогда, пока пользователь в настройках, оно не
+        // замирает, и будить его не нужно. Снимаем, как только туннель поднят, приложение
+        // снова на экране или прошло DialSessionMax.
+
+        private static readonly TimeSpan DialSessionMax = TimeSpan.FromSeconds(90);
+
+        private ExtendedExecutionSession _dialSession;
+        private System.Diagnostics.Stopwatch _dialSessionAge;
+
+        private async Task KeepAwakeWhileDialingAsync()
+        {
+            EndDialSession("новый набор");
+
+            var session = new ExtendedExecutionSession
+            {
+                Reason = ExtendedExecutionReason.Unspecified,
+                Description = "Подключение VPN"
+            };
+            session.Revoked += (s, e) =>
+            {
+                App.Life("продление работы отозвано системой: " + e.Reason);
+                if (ReferenceEquals(_dialSession, session)) _dialSession = null;
+                try { session.Dispose(); } catch { }
+            };
+
+            ExtendedExecutionResult result;
+            try
+            {
+                result = await session.RequestExtensionAsync();
+            }
+            catch (Exception ex)
+            {
+                AppLog.W("  продлить работу приложения на время набора не удалось: " + ex.Message);
+                App.Life("продление работы: ошибка " + ex.Message);
+                try { session.Dispose(); } catch { }
+                return;
+            }
+
+            AppLog.W("  продление работы приложения на время набора: " + result);
+            App.Life("продление работы на время набора: " + result);
+            if (result == ExtendedExecutionResult.Allowed)
+            {
+                _dialSession = session;
+                _dialSessionAge = System.Diagnostics.Stopwatch.StartNew();
+            }
+            else
+            {
+                try { session.Dispose(); } catch { }
+            }
+        }
+
+        private void EndDialSession(string why)
+        {
+            var session = _dialSession;
+            _dialSession = null;
+            if (session == null) return;
+            try { session.Dispose(); } catch { }
+            App.Life("продление работы снято: " + why);
         }
 
         // Сколько ждать конца прежнего сеанса перед набором. Идущее подключение флаг отмены

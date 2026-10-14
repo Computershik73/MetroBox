@@ -27,6 +27,10 @@ namespace VlessApp
             this.InitializeComponent();
             this.Suspending += OnSuspending;
 
+            // Здесь, а не в HookLifecycle: конструктор выполняется и в процессе туннеля, и по
+            // applife.txt видно, когда система замораживает и будит его вместе с приложением.
+            this.Resuming += (s, e) => Life("Resuming");
+
             // Падение приложения иначе видно только в системном журнале ошибок, и то
             // одним кодом 0x80131500 без текста. Записываем исключение к себе, чтобы
             // пользователь мог прислать его вместе с остальным журналом.
@@ -128,7 +132,6 @@ namespace VlessApp
             if (_lifeHooked) return;
             _lifeHooked = true;
 
-            this.Resuming += (s, e) => Life("Resuming");
             this.EnteredBackground += (s, e) => Life("EnteredBackground");
             this.LeavingBackground += (s, e) => Life("LeavingBackground");
             try
