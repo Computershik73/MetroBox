@@ -36,8 +36,8 @@ namespace VlessVpnTask
         // Теперь задача ведёт себя как обычная фоновая задача: отсрочка держится, только
         // пока она нужна. Активация, принёсшая Connect, держит процесс до конца сеанса.
         // Любая другая (Disconnect, событие без вызова плагина) отпускается через
-        // ActivationSettleMs. После сеанса отпускается всё, что осталось. Сами из процесса
-        // не выходим: его жизнью распоряжается система.
+        // ActivationSettleMs. После сеанса отпускается всё, что осталось, а через несколько
+        // секунд без дела процесс завершает себя сам (см. раздел «процесс без дела уходит»).
 
         private sealed class Activation
         {
@@ -292,6 +292,10 @@ namespace VlessVpnTask
 
         private static void ResetIdleReleases()
         {
+            // Счёт уходов процесса без дела — туда же: подключение пришло, круга нет.
+            if (TunnelContract.ReadIdleExits() != 0) TunnelContract.WriteIdleExits(0);
+            _idleExitLimitLogged = false;
+
             lock (_gate)
             {
                 _idleLimitLogged = false;
@@ -521,6 +525,12 @@ namespace VlessVpnTask
             lock (_gate)
             {
                 if (_reaper != null) return;
+
+                // Точка отсчёта просьб приложения «уйди» — с рождения процесса: просьба,
+                // пришедшая до его первого тика, иначе стала бы точкой отсчёта и пропала.
+                long seq;
+                if (TunnelContract.TryReadIdleExitSeq(out seq)) _idleExitBaseline = seq;
+
                 try { _reaper = new System.Threading.Timer(_ => ReaperTick(), null, ReaperPeriodMs, ReaperPeriodMs); }
                 catch (Exception ex) { FileLog.Important($"[BG TASK] Не удалось завести сборщик простоя: {ex.Message}"); }
             }
@@ -528,6 +538,8 @@ namespace VlessVpnTask
 
         private static void ReaperTick()
         {
+            TryIdleExit();
+
             if (System.Threading.Volatile.Read(ref VlessVpnPlugin.ConnectsFinished) == 0) return;
 
             lock (_gate)
@@ -542,6 +554,102 @@ namespace VlessVpnTask
             }
 
             RequestRelease("простой");
+        }
+
+        // ===================== процесс без дела уходит =====================
+        //
+        // Процесс туннеля без сеанса система считает частью приложения и замораживает
+        // вместе с ним. 14 октября (1.5.0.1) после «Отключить» приложение осталось открытым,
+        // пользователь выбрал другой сервер и ушёл в настройки VPN — приложение заморозили,
+        // а с ним и этот процесс (Suspending с его номером в applife.txt в ту же
+        // миллисекунду). «Подключить» в настройках упёрлось в замороженный процесс и
+        // кончилось ошибкой 691, до плагина вызов не дошёл. В 1.5.0.0 приложение после
+        // отключения закрывалось, система снимала вместе с ним и этот процесс, и следующее
+        // подключение поднимало свежий — поэтому там 691 не было.
+        //
+        // Теперь процесс, которому делать нечего (сеанса нет, ни одной отсрочки,
+        // последняя активация — IdleExitAfterMs назад), завершает себя сам. Приложение,
+        // собираясь открыть настройки VPN, может попросить об этом сразу
+        // (TunnelContract.RequestIdleExit) и ждёт, пока замок освободится.
+        //
+        // Завершаемся TerminateProcess, а не CoreApplication.Exit: тот процесс не убивает
+        // (14 октября, 03:03, — см. шапку раздела об активациях).
+        //
+        // Защита от круга: если система в ответ на уход поднимает новый процесс без
+        // подключения, тот через пять секунд уйдёт снова. Такие уходы считаем подряд, через
+        // все процессы; счёт обнуляет только Connect. После IdleExitLimit сами больше не
+        // уходим — кроме случая, когда об этом просит приложение.
+
+        private const int IdleExitAfterMs = 5000;
+        private const int IdleExitLimit = 3;
+
+        private static int _idleExitBusy;
+        private static long _idleExitBaseline = -1;   // номер просьбы на момент первого чтения; -1 — ещё не прочитан
+        private static bool _idleExitLimitLogged;
+
+        [DllImport("api-ms-win-core-processthreads-l1-1-0.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("api-ms-win-core-processthreads-l1-1-0.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+        // С таймера сборщика простоя, раз в секунду.
+        private static void TryIdleExit()
+        {
+            if (System.Threading.Interlocked.Exchange(ref _idleExitBusy, 1) == 1) return;
+            try
+            {
+                bool asked = false;
+                long seq;
+                if (TunnelContract.TryReadIdleExitSeq(out seq))
+                {
+                    if (_idleExitBaseline < 0) _idleExitBaseline = seq;
+                    else if (seq > _idleExitBaseline) asked = true;
+                }
+
+                lock (_gate)
+                {
+                    if (_held.Count > 0 || _releasePending) return;
+                }
+                if (SessionLive() || _plugin.EndingSession) return;
+
+                // Свежая активация ещё может принести Connect — её срок не трогаем никогда.
+                long sinceActivationMs = MsBetween(System.Threading.Interlocked.Read(ref _lastActivationTicks), Stopwatch.GetTimestamp());
+                if (sinceActivationMs < (asked ? ActivationSettleMs : IdleExitAfterMs)) return;
+
+                int exits = TunnelContract.ReadIdleExits();
+                if (!asked && exits >= IdleExitLimit)
+                {
+                    if (!_idleExitLimitLogged)
+                    {
+                        _idleExitLimitLogged = true;
+                        FileLog.Important($"[BG TASK] Процесс без дела, но уходить сам больше не буду: {exits} ухода подряд без единого подключения — похоже на круг.");
+                    }
+                    return;
+                }
+                TunnelContract.WriteIdleExits(exits + 1);
+
+                FileLog.Important(asked
+                    ? "[BG TASK] Приложение просит процесс без дела уйти — завершаю его, следующее подключение поднимет свежий."
+                    : $"[BG TASK] Процесс без дела {sinceActivationMs / 1000} с — завершаю его сам, следующее подключение поднимет свежий (уход подряд: {exits + 1}).");
+                FileLog.Drain(500);
+
+                try { TerminateProcess(GetCurrentProcess(), 0); }
+                catch (Exception ex)
+                {
+                    FileLog.Important($"[BG TASK] TerminateProcess недоступен ({ex.Message}) — пробую CoreApplication.Exit.");
+                    try { Windows.ApplicationModel.Core.CoreApplication.Exit(); } catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                try { FileLog.Important($"[BG TASK] Уход процесса без дела не удался: {ex.Message}"); } catch { }
+            }
+            finally
+            {
+                System.Threading.Volatile.Write(ref _idleExitBusy, 0);
+            }
         }
 
         // ===================== сторож приложения =====================
@@ -561,10 +669,8 @@ namespace VlessVpnTask
         // поднимался). Отсрочка считается от конца Connect — за неё перезапущенное
         // приложение успевает вернуться и подхватить туннель.
         //
-        // Процесс без туннеля сторож не трогает. В 1.4.0.8 он заставлял такой процесс
-        // выйти, и это оказалось вредно: выход не убивает процесс, а оставляет его висеть с
-        // plugin.alive в руках (см. шапку раздела об активациях). Процесс без сеанса теперь
-        // просто ничего не держит.
+        // Процесс без туннеля сторож не трогает: такой процесс уходит сам, когда ему нечего
+        // делать (см. раздел «процесс без дела уходит»), с приложением или без него.
 
         private const int AppGuardPeriodMs = 5000;
         private const int AppGuardGraceMs = 30000;
@@ -655,9 +761,9 @@ namespace VlessVpnTask
         // 4.4 с, а в худшем случае на минуту). Поэтому процесс держит plugin.alive
         // монопольно открытым всю свою жизнь и НИКОГДА не закрывает его сам: освободить
         // файл может только смерть процесса. «Свободен» для приложения значит ровно
-        // «процесса больше нет». Обратное неверно: процесс без сеанса может жить, сколько
-        // решит система, и замок при этом занят — о туннеле приложение судит по записи
-        // сеанса, а не по одному замку.
+        // «процесса больше нет». Обратное неверно: процесс без сеанса живёт ещё несколько
+        // секунд, пока не уйдёт сам, и замок при этом занят — о туннеле приложение судит по
+        // записи сеанса, а не по одному замку.
         //
         // С первого раза файл может не открыться: его как раз проверяет приложение, или
         // ещё жив прежний процесс туннеля. Десять секунд повторяем каждые 500 мс, дальше —
