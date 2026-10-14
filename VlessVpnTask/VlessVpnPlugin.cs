@@ -107,16 +107,25 @@ namespace VlessVpnTask
             string.Equals(Type, "ws", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(Type, "websocket", StringComparison.OrdinalIgnoreCase);
 
+        // gRPC («gun» в xray): HTTP/2-стримы общего туннеля, см. GrpcFramer. Режим multi
+        // приходит в том же поле, что и режим xhttp (v_XhttpMode ← profile.Mode).
+        public bool IsGrpc =>
+            string.Equals(Type, "grpc", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(Type, "gun", StringComparison.OrdinalIgnoreCase);
+
+        public bool IsGrpcMulti =>
+            IsGrpc && string.Equals((XhttpMode ?? "").Trim(), "multi", StringComparison.OrdinalIgnoreCase);
+
         // Shadowsocks/Outline: собственный AEAD-транспорт, ни Reality, ни MUX не участвуют.
         public bool IsShadowsocks =>
             string.Equals(Type, "shadowsocks", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(Type, "ss", StringComparison.OrdinalIgnoreCase);
 
         // xtls-rprx-vision активен только для своего flow и только на raw TCP
-        // (не ws/xhttp), как и в xray-core.
+        // (не ws/xhttp/grpc), как и в xray-core.
         public bool IsVision =>
             string.Equals((Flow ?? "").Trim(), "xtls-rprx-vision", StringComparison.OrdinalIgnoreCase)
-            && !IsWs && !IsXhttp;
+            && !IsWs && !IsXhttp && !IsGrpc;
 
         public string EffectiveXhttpMode
         {
@@ -640,7 +649,7 @@ namespace VlessVpnTask
                     throw new Exception($"Шифр Shadowsocks '{_config.Method}' не поддерживается. " +
                                         "Нужен aes-128-gcm, aes-192-gcm, aes-256-gcm или chacha20-ietf-poly1305.");
 
-                FileLog.Important($"[VPN PLUGIN] Type='{_config.Type}', IsXhttp={_config.IsXhttp}, Path='{_config.Path}'");
+                FileLog.Important($"[VPN PLUGIN] Type='{_config.Type}', IsXhttp={_config.IsXhttp}, IsGrpc={_config.IsGrpc}, Path='{_config.Path}'");
                 // Резолвим ДО подъёма TUN и с повторами: сразу после переключения сети
                 // (особенно на только что поднятом Wi-Fi) DNS часто ещё не готов, а одной
                 // попытки с таймаутом 5 с не хватало. Если ServerIp останется пустым, дальше
@@ -714,9 +723,10 @@ namespace VlessVpnTask
                 // vision несовместим с MUX (xray запрещает mux при xtls-rprx-vision),
                 // поэтому vision-профили тоже работают в per-flow DIRECT-режиме.
                 // Shadowsocks мультиплексора не имеет вовсе — только per-flow соединения.
-                bool direct = _config.IsXhttp || _config.IsWs || _config.IsVision || _config.IsShadowsocks;
+                // gRPC — как xhttp stream-one: каждый поток — свой стрим общего H2-туннеля.
+                bool direct = _config.IsXhttp || _config.IsWs || _config.IsVision || _config.IsShadowsocks || _config.IsGrpc;
 
-                FileLog.Important($"[VPN PLUGIN] Выбран режим: {(direct ? "DIRECT (shadowsocks/xhttp/ws/vision без mux)" : "MUX")}");
+                FileLog.Important($"[VPN PLUGIN] Выбран режим: {(direct ? "DIRECT (shadowsocks/xhttp/grpc/ws/vision без mux)" : "MUX")}");
 
                 _natEngine = new NatEngine();
                 _natEngine.Channel = _channel;

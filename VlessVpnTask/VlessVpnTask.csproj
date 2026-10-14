@@ -128,6 +128,7 @@
     <Compile Include="AwgCrypto.cs" />
     <Compile Include="AwgEngine.cs" />
     <Compile Include="AwgTunnel.cs" />
+    <Compile Include="GrpcFramer.cs" />
     <Compile Include="H2Mux.cs" />
     <Compile Include="LiveTile.cs" />
     <Compile Include="Http2Conn.cs" />

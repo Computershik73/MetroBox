@@ -318,7 +318,7 @@ namespace VlessApp
         // в ветку raw TCP и не поднималось — снаружи это «сервер не отвечает».
         private static readonly HashSet<string> SupportedVlessTypes =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        { "tcp", "raw", "ws", "websocket", "xhttp", "splithttp" };
+        { "tcp", "raw", "ws", "websocket", "xhttp", "splithttp", "grpc", "gun" };
 
         public static string WhyUnsupportedScheme(string scheme)
         {
@@ -333,8 +333,6 @@ namespace VlessApp
             if (p == null || p.IsShadowsocks || p.IsAmneziaWg) return null;
             string t = (p.Type ?? "tcp").Trim();
             if (SupportedVlessTypes.Contains(t)) return null;
-            if (string.Equals(t, "grpc", StringComparison.OrdinalIgnoreCase))
-                return "транспорт gRPC не реализован";
             if (string.Equals(t, "httpupgrade", StringComparison.OrdinalIgnoreCase))
                 return "транспорт HTTPUpgrade не реализован (близок к ws, но это другой хендшейк)";
             if (string.Equals(t, "h2", StringComparison.OrdinalIgnoreCase) ||
@@ -504,6 +502,10 @@ namespace VlessApp
                             case "shortid": profile.ShortId = val; break;
                             case "flow": profile.Flow = val; break;
                             case "path": profile.Path = val; break;
+                            // gRPC: имя сервиса — в том же поле, что и путь у ws/xhttp;
+                            // authority — в поле Host (оно и идёт в :authority запроса).
+                            case "servicename": profile.Path = val; break;
+                            case "authority": profile.Host = val; break;
                             case "host": profile.Host = val; break;
                             case "alpn": profile.Alpn = val; break;
                             case "mode": profile.Mode = val; break;
@@ -1635,6 +1637,12 @@ namespace VlessApp
                     {
                         profile.Path = GetJsonString(grpc, "serviceName");
                         profile.Host = GetJsonString(grpc, "authority");
+                        // multiMode — булево поле; в Mode кладём его как режим, туннель
+                        // читает его оттуда же, где режим xhttp.
+                        if (grpc.ContainsKey("multiMode") &&
+                            grpc.GetNamedValue("multiMode").ValueType == JsonValueType.Boolean &&
+                            grpc.GetNamedBoolean("multiMode"))
+                            profile.Mode = "multi";
                     }
 
                     var ws = GetJsonObject(ss, "wsSettings");

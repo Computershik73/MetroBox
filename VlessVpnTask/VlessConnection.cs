@@ -1414,6 +1414,10 @@ namespace VlessVpnTask
         private bool _muxEnabled;
         private H2Stream _muxStream;
 
+        // gRPC: тот же стрим общего туннеля, но поток в нём завёрнут в gRPC-сообщения.
+        private GrpcFramer _grpc;
+        private bool _grpcFirstLogged;
+
         // xtls-rprx-vision
         private bool _visionEnabled;
         private VisionWrap _visionWrap;
@@ -1599,6 +1603,10 @@ namespace VlessVpnTask
                     if (xmode == XhttpTransportMode.StreamUp) return await StartSplitAsync(false);
                     // stream-one — проваливаемся в обычный путь ниже
                 }
+
+                // gRPC другого пути не имеет: только стрим общего H2-туннеля.
+                if (_cfg.IsGrpc && _directMode)
+                    return await StartH2MuxAsync();
 
                 // Вариант B: xhttp stream-one direct → мультиплексируем через общий
                 // Reality+H2 туннель вместо собственного сокета/хендшейка на этот flow.
@@ -1909,7 +1917,15 @@ namespace VlessVpnTask
                     return false;
                 }
                 _muxEnabled = true;
-                FileLog.Important($"[H2MUX] xhttp stream-one через общий туннель, H2 sid={_muxStream.Id}.");
+                if (_cfg.IsGrpc)
+                {
+                    _grpc = new GrpcFramer();
+                    FileLog.Important($"[H2MUX] gRPC через общий туннель, H2 sid={_muxStream.Id}.");
+                }
+                else
+                {
+                    FileLog.Important($"[H2MUX] xhttp stream-one через общий туннель, H2 sid={_muxStream.Id}.");
+                }
                 return true;
             }
             catch (Exception ex)
@@ -1987,6 +2003,11 @@ namespace VlessVpnTask
                 else
                 {
                     payload = data ?? new byte[0];
+                }
+                if (_grpc != null)
+                {
+                    if (payload.Length == 0) return;
+                    payload = GrpcFramer.Wrap(payload);
                 }
                 await _muxStream.WriteAsync(payload);
                 return;
@@ -2330,7 +2351,43 @@ namespace VlessVpnTask
 
         private async Task<byte[]> ReadUnderlyingRecordAsync()
         {
-            if (_muxEnabled) return await _muxStream.ReadDownAsync();
+            if (_muxEnabled)
+            {
+                if (_grpc == null) return await _muxStream.ReadDownAsync();
+
+                // gRPC: из DATA собираем сообщения и отдаём их содержимое. Пустой кусок
+                // наверх не уходит — читаем дальше, пока не наберётся хоть одно сообщение.
+                while (true)
+                {
+                    byte[] got = _grpc.Pull();
+                    if (got != null) return got;
+
+                    byte[] chunk = await _muxStream.ReadDownAsync();
+                    if (chunk == null)
+                    {
+                        if (!_grpcFirstLogged)
+                        {
+                            _grpcFirstLogged = true;
+                            FileLog.Important($"[GRPC] sid={_muxStream.Id}: сервер закрыл поток, не прислав ни одного сообщения"
+                                              + (_muxStream.Status > 0 && _muxStream.Status != 200 ? $" (HTTP {_muxStream.Status})" : "")
+                                              + ". Если так кончается каждый поток — сервер не принял путь (serviceName) или authority.");
+                        }
+                        return null;
+                    }
+
+                    string error;
+                    if (!_grpc.Feed(chunk, out error))
+                    {
+                        FileLog.Important($"[GRPC ERROR] sid={_muxStream.Id}: {error}");
+                        return null;
+                    }
+                    if (!_grpcFirstLogged)
+                    {
+                        _grpcFirstLogged = true;
+                        FileLog.Important($"[GRPC] sid={_muxStream.Id}: первый ответ сервера, {chunk.Length} б.");
+                    }
+                }
+            }
             if (_wsEnabled) return await _ws.ReceiveAsync();
             if (_splitEnabled) return await _split.ReadDownAsync();
             if (_h2Enabled)

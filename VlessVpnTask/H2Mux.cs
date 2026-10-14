@@ -98,6 +98,7 @@ namespace VlessVpnTask
         private readonly VlessConfig _cfg;
         private readonly string _authority;
         private readonly string _path;
+        private readonly bool _grpc;   // стримы этого туннеля — gRPC, а не xhttp stream-one
 
         private StreamSocket _socket;
         private DataReader _reader;
@@ -135,6 +136,20 @@ namespace VlessVpnTask
         public H2MuxTransport(VlessConfig cfg)
         {
             _cfg = cfg;
+            _grpc = cfg.IsGrpc;
+            if (_grpc)
+            {
+                // :authority — как у xray: заданный authority, иначе для TLS — SNI, иначе
+                // адрес сервера с портом (так его ставит grpc-go). Сервер xray его не
+                // проверяет, но прокси перед ним (nginx) может.
+                bool tls = string.Equals(cfg.Security ?? "", "tls", StringComparison.OrdinalIgnoreCase);
+                _authority = !string.IsNullOrEmpty(cfg.Host) ? cfg.Host
+                           : tls && !string.IsNullOrEmpty(cfg.Sni) ? cfg.Sni
+                           : cfg.Address + ":" + cfg.Port;
+                _path = GrpcFramer.BuildPath(cfg.Path, cfg.IsGrpcMulti);
+                FileLog.Important($"[GRPC] Запрос: POST {_path}, :authority {_authority}, режим {(cfg.IsGrpcMulti ? "multi" : "gun")}.");
+                return;
+            }
             string host = !string.IsNullOrEmpty(cfg.Host) ? cfg.Host
                         : (!string.IsNullOrEmpty(cfg.Sni) ? cfg.Sni : cfg.Address);
             _authority = host;
@@ -672,6 +687,8 @@ namespace VlessVpnTask
 
         private byte[] BuildHeaders(int sid)
         {
+            if (_grpc) return BuildGrpcHeaders(sid);
+
             int padMin = _cfg.XPaddingMin > 0 ? _cfg.XPaddingMin : 100;
             int padMax = _cfg.XPaddingMax > padMin ? _cfg.XPaddingMax : 1000;
             int padLen = new Random().Next(padMin, padMax + 1);
@@ -684,6 +701,25 @@ namespace VlessVpnTask
             h.Add(0x04); WriteHpackStr(h, _path);       // :path
             h.Add(0x00); WriteHpackStr(h, "content-type"); WriteHpackStr(h, "application/octet-stream");
             h.Add(0x00); WriteHpackStr(h, "referer"); WriteHpackStr(h, referer);
+
+            var o = new List<byte>();
+            WriteFrameHeader(o, h.Count, 0x1, 0x4, sid); // HEADERS, END_HEADERS
+            o.AddRange(h);
+            return o.ToArray();
+        }
+
+        // Запрос gRPC — как его шлёт grpc-go в xray: POST на путь сервиса, content-type
+        // application/grpc, te: trailers (без него gRPC-сервер отвечает ошибкой).
+        private byte[] BuildGrpcHeaders(int sid)
+        {
+            var h = new List<byte>();
+            h.Add(0x83);                                // :method POST
+            h.Add(0x87);                                // :scheme https
+            h.Add(0x04); WriteHpackStr(h, _path);       // :path
+            h.Add(0x01); WriteHpackStr(h, _authority);  // :authority
+            h.Add(0x00); WriteHpackStr(h, "content-type"); WriteHpackStr(h, "application/grpc");
+            h.Add(0x00); WriteHpackStr(h, "user-agent"); WriteHpackStr(h, "grpc-go/1.67.1");
+            h.Add(0x00); WriteHpackStr(h, "te"); WriteHpackStr(h, "trailers");
 
             var o = new List<byte>();
             WriteFrameHeader(o, h.Count, 0x1, 0x4, sid); // HEADERS, END_HEADERS

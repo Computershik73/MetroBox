@@ -1128,39 +1128,20 @@ namespace VlessApp
 
                 // Транспорт, для которого у нас нет кода, раньше молча уезжал в ветку
                 // raw TCP и не поднимался: пользователь видел «сервер не отвечает»
-                // вместо «этого транспорта тут нет». gRPC ниже — частный случай с
-                // собственным текстом, он проверяется первым.
+                // вместо «этого транспорта тут нет».
                 string badTransport = VlessProfile.WhyUnsupportedTransport(profile);
-                if (badTransport != null &&
-                    !string.Equals(profile.Type, "grpc", StringComparison.OrdinalIgnoreCase))
+                if (badTransport != null)
                 {
                     AppLog.W("  ОТКАЗ: " + badTransport);
                     var trDialog = new ContentDialog
                     {
                         Title = "Транспорт не поддерживается",
                         Content = $"Профиль «{profile.Name}»: {badTransport}.\n\n" +
-                                  "Поддерживаются: TCP (в том числе XTLS-Vision), WebSocket и XHTTP/SplitHTTP."
+                                  "Поддерживаются: TCP (в том числе XTLS-Vision), WebSocket, XHTTP/SplitHTTP и gRPC."
                     };
                     SetDialogCloseButton(trDialog, "ОК");
                     await ShowFlowDialogAsync(trDialog, "транспорт не поддерживается");
                     StatusText.Text = "Подключение отменено (транспорт не поддерживается).";
-                    return;
-                }
-
-                // Блокировка gRPC транспорта
-                if (string.Equals(profile.Type, "grpc", StringComparison.OrdinalIgnoreCase))
-                {
-                    var grpcDialog = new ContentDialog
-                    {
-                        Title = "Транспорт не поддерживается",
-                        Content = "Транспорт gRPC пока не поддерживается данным приложением.\n\n" +
-                                  "Пожалуйста, выберите профиль с другим типом транспорта (например, TCP или XHTTP)."
-                    };
-                    SetDialogCloseButton(grpcDialog, "ОК");
-
-                    await ShowFlowDialogAsync(grpcDialog, "gRPC не поддерживается");
-                    AppLog.W("  ОТКАЗ: транспорт gRPC не реализован");
-                    StatusText.Text = "Подключение отменено (gRPC не поддерживается).";
                     return;
                 }
 
@@ -1499,8 +1480,6 @@ namespace VlessApp
         // То, с чем подключение не состоится вовсе, — те же проверки, что в начале потока.
         private static string WhyCannotConnect(VlessProfile p)
         {
-            if (string.Equals(p.Type, "grpc", StringComparison.OrdinalIgnoreCase))
-                return "транспорт gRPC не поддерживается";
             string badTransport = VlessProfile.WhyUnsupportedTransport(p);
             if (badTransport != null) return badTransport;
             if (p.IsShadowsocks && !VlessProfile.IsSupportedSsMethod(p.Method))
