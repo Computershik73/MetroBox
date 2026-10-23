@@ -362,7 +362,7 @@
                         <StackPanel>
                             <!-- Название приложения (MetroBox) -->
                             <TextBlock Text="MetroBox" FontSize="28" FontWeight="Bold" Foreground="#3B82F6" HorizontalAlignment="Center"/>
-                            <TextBlock Text="Версия 1.5.0.6" FontSize="12" Foreground="#6B7280" HorizontalAlignment="Center" Margin="0,4,0,20"/>
+                            <TextBlock Text="Версия 1.5.0.7" FontSize="12" Foreground="#6B7280" HorizontalAlignment="Center" Margin="0,4,0,20"/>
 
                             <!-- Описание -->
                             <TextBlock Text="Современный клиент VLESS VPN для устройств под управлением Windows 10 Mobile." 
@@ -401,6 +401,21 @@
                                 </StackPanel>
                             </Button>
                             <TextBlock x:Name="ShareLogHint" Text="" FontSize="11" Foreground="#6B7280" TextWrapping="Wrap" Margin="0,8,0,0"/>
+
+                            <!-- Подробный журнал: по умолчанию выкл, т.к. на слабых телефонах тормозит -->
+                            <Grid Margin="0,12,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,10,0" VerticalAlignment="Center">
+                                    <TextBlock Text="Подробный журнал" Foreground="#E2E8F0" FontSize="14"/>
+                                    <TextBlock Text="Пишет каждый пакет — нужен, только если сервер не подключается. На слабых телефонах заметно снижает скорость, поэтому обычно держите выключенным. Применяется при следующем подключении."
+                                               FontSize="12" Foreground="#9CA3AF" TextWrapping="Wrap" LineHeight="16" Margin="0,2,0,0"/>
+                                </StackPanel>
+                                <ToggleSwitch x:Name="VerboseLogToggle" Grid.Column="1" VerticalAlignment="Center"
+                                              MinWidth="0" OnContent="" OffContent="" Toggled="VerboseLogToggle_Toggled"/>
+                            </Grid>
 
                             <!-- Производительность: выбор шифра для слабых телефонов без AES-ускорителя -->
                             <TextBlock Text="Производительность:" FontSize="14" FontWeight="Bold" Foreground="White" Margin="0,18,0,8"/>

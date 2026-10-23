@@ -1025,9 +1025,12 @@ public void SignalStop()
                 while (carrier.Running)
                 {
 
-                    FileLog.Important($"[MUXLOOP] жду downstream...");
+                    // Горячий цикл загрузки: по строке на каждое чтение из мультиплексора.
+                    // Был FileLog.Important (писался всегда), из-за чего на слабом телефоне
+                    // забивал журнал и тормозил скачивание. Теперь — только при Verbose.
+                    if (FileLog.Verbose) FileLog.W("[MUXLOOP] жду downstream...");
                     byte[] raw = await conn.ReadVlessPayloadAsync();
-                    FileLog.Important($"[MUXLOOP] получено {(raw == null ? "null" : raw.Length + "b")}");
+                    if (FileLog.Verbose) FileLog.W($"[MUXLOOP] получено {(raw == null ? "null" : raw.Length + "b")}");
                     if (raw == null) break;
                     if (raw.Length == 0) continue;
                     inBuf.Append(raw, raw.Length);

@@ -3218,12 +3218,26 @@ namespace VlessApp
             _initingSettings = true;
             try
             {
-                PreferChaChaToggle.IsOn =
-                    (Windows.Storage.ApplicationData.Current.LocalSettings.Values["v_PreferChaCha"] as bool?) ?? false;
+                var v = Windows.Storage.ApplicationData.Current.LocalSettings.Values;
+                PreferChaChaToggle.IsOn = (v["v_PreferChaCha"] as bool?) ?? false;
+                VerboseLogToggle.IsOn = (v["v_DebugLog"] as bool?) ?? false;
             }
             catch { }
             _initingSettings = false;
             AboutPageGrid.Visibility = Visibility.Visible;
+        }
+
+        // Подробный (пакетный) журнал. По умолчанию выключен — на слабых телефонах он резал
+        // скорость. Туннель читает v_DebugLog при старте процесса (FileLog), применяется на
+        // следующем подключении. Важные строки пишутся всегда, независимо от этого флага.
+        private void VerboseLogToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_initingSettings) return;
+            try
+            {
+                Windows.Storage.ApplicationData.Current.LocalSettings.Values["v_DebugLog"] = VerboseLogToggle.IsOn;
+            }
+            catch { }
         }
 
         // Предпочтение ChaCha20 в REALITY. Туннель (отдельный процесс) читает v_PreferChaCha
