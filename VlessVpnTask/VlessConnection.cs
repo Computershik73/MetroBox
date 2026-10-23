@@ -862,6 +862,24 @@ namespace VlessVpnTask
             catch { }
         }
 
+        // Предпочтение ChaCha20 в REALITY. Читаем из общих настроек пакета один раз на
+        // процесс (как FileLog.Verbose): приложение пишет v_PreferChaCha, туннель читает.
+        // Смена применяется при следующем подключении (новый процесс туннеля).
+        private static bool? _preferChaCha;
+        private static bool PreferChaChaInReality()
+        {
+            if (_preferChaCha.HasValue) return _preferChaCha.Value;
+            bool v = false;
+            try
+            {
+                var s = Windows.Storage.ApplicationData.Current.LocalSettings.Values;
+                if (s.TryGetValue("v_PreferChaCha", out object o) && o is bool b) v = b;
+            }
+            catch { }
+            _preferChaCha = v;
+            return v;
+        }
+
         private byte[] BuildRealityClientHello()
         {
             ushort gCipher = NextGrease();
@@ -889,16 +907,24 @@ namespace VlessVpnTask
 
                 // cipher_suites.
                 //
-                // REALITY: GREASE + только TLS_AES_128_GCM_SHA256 (0x1301). 0x1301 обязателен
-                // в любом TLS 1.3 сервере (RFC 8446 §9.1), а наш KDF умеет только SHA-256.
-                // Предлагать 0x1302/0x1303 нельзя — сервер их выберет, а расшифровать мы не
-                // сможем (ровно так и ломалось: сервер выбирал 0x1302).
+                // Клиент реализует все три шифра TLS 1.3: 0x1301 (AES-128-GCM-SHA256),
+                // 0x1302 (AES-256-GCM-SHA384) и 0x1303 (ChaCha20-Poly1305-SHA256) — см.
+                // ParseServerHello (ветки _sha384 и _chacha). 0x1301 обязателен в любом
+                // сервере TLS 1.3 (RFC 8446 §9.1). Старое ограничение «только 0x1301, иначе
+                // не расшифруем» снято: 0x1302/0x1303 теперь поддержаны.
+                //
+                // REALITY: по умолчанию предлагаем только 0x1301. Но на телефонах без
+                // аппаратного AES (Lumia 650 и прочие на Cortex-A7/ARMv7 — крипторасширений
+                // ARMv8 нет) софтовый AES-GCM медленный, а ChaCha20 быстрый. Тогда по настройке
+                // v_PreferChaCha предлагаем ТОЛЬКО 0x1303: если оставить рядом 0x1301, Go-сервер
+                // (на VPS почти всегда есть AES-NI) выберет AES-GCM по СВОЕМУ железу, и телефон
+                // останется на медленном шифре. Длина списка (4 байта с GREASE) та же, что у
+                // одинокого 0x1301, поэтому отпечаток по длине не меняется.
                 //
                 // ОБЫЧНЫЙ TLS (PlainTls): одинокий 0x1301 — крайне нетипичный отпечаток. Happ
                 // ходит на этот же сервер с uTLS-отпечатком Chrome и работает, а наш ClientHello
-                // сервер/фильтр рвёт до ServerHello. Поэтому предлагаем Chrome-подобный набор.
-                // Если сервер выберет шифр, который мы не реализуем, ParseServerHello скажет об
-                // этом явно (и тогда будет понятно, что именно доделывать).
+                // сервер/фильтр рвёт до ServerHello. Поэтому предлагаем Chrome-подобный набор
+                // (ChaCha тут не навязываем — сломали бы маскировку под Chrome).
                 byte[] cipherSuites;
                 if (PlainTls)
                 {
@@ -911,6 +937,16 @@ namespace VlessVpnTask
                         0xc0,0x13, 0xc0,0x14,
                         0x00,0x9c, 0x00,0x9d, 0x00,0x2f, 0x00,0x35
                     };
+                }
+                else if (PreferChaChaInReality())
+                {
+                    cipherSuites = new byte[]
+                    {
+                        (byte)(gCipher >> 8), (byte)gCipher,
+                        0x13, 0x03
+                    };
+                    FileLog.Important("[REALITY TLS 1.3] Предлагаю серверу только ChaCha20-Poly1305 " +
+                                      "(0x1303): включено предпочтение ChaCha (устройство без аппаратного AES).");
                 }
                 else
                 {

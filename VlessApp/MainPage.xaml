@@ -362,7 +362,7 @@
                         <StackPanel>
                             <!-- Название приложения (MetroBox) -->
                             <TextBlock Text="MetroBox" FontSize="28" FontWeight="Bold" Foreground="#3B82F6" HorizontalAlignment="Center"/>
-                            <TextBlock Text="Версия 1.5.0.5" FontSize="12" Foreground="#6B7280" HorizontalAlignment="Center" Margin="0,4,0,20"/>
+                            <TextBlock Text="Версия 1.5.0.6" FontSize="12" Foreground="#6B7280" HorizontalAlignment="Center" Margin="0,4,0,20"/>
 
                             <!-- Описание -->
                             <TextBlock Text="Современный клиент VLESS VPN для устройств под управлением Windows 10 Mobile." 
@@ -401,6 +401,22 @@
                                 </StackPanel>
                             </Button>
                             <TextBlock x:Name="ShareLogHint" Text="" FontSize="11" Foreground="#6B7280" TextWrapping="Wrap" Margin="0,8,0,0"/>
+
+                            <!-- Производительность: выбор шифра для слабых телефонов без AES-ускорителя -->
+                            <TextBlock Text="Производительность:" FontSize="14" FontWeight="Bold" Foreground="White" Margin="0,18,0,8"/>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,10,0" VerticalAlignment="Center">
+                                    <TextBlock Text="Предпочитать ChaCha20" Foreground="#E2E8F0" FontSize="14"/>
+                                    <TextBlock Text="Для телефонов без аппаратного AES (например, Lumia 650): просит сервер REALITY использовать ChaCha20 вместо AES-GCM. Включите, если медленно грузится YouTube. Применяется при следующем подключении."
+                                               FontSize="12" Foreground="#9CA3AF" TextWrapping="Wrap" LineHeight="16" Margin="0,2,0,0"/>
+                                </StackPanel>
+                                <ToggleSwitch x:Name="PreferChaChaToggle" Grid.Column="1" VerticalAlignment="Center"
+                                              MinWidth="0" OnContent="" OffContent="" Toggled="PreferChaChaToggle_Toggled"/>
+                            </Grid>
                         </StackPanel>
                     </Border>
                 </ScrollViewer>

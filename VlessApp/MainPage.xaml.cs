@@ -3209,9 +3209,33 @@ namespace VlessApp
             }
         }
 
+        private bool _initingSettings;
+
         private void SettingsBtn_Click(object sender, RoutedEventArgs e)
         {
+            // Отражаем сохранённое состояние, не вызывая запись обратно (Toggled сработает
+            // и при программной установке IsOn — поэтому ставим флаг инициализации).
+            _initingSettings = true;
+            try
+            {
+                PreferChaChaToggle.IsOn =
+                    (Windows.Storage.ApplicationData.Current.LocalSettings.Values["v_PreferChaCha"] as bool?) ?? false;
+            }
+            catch { }
+            _initingSettings = false;
             AboutPageGrid.Visibility = Visibility.Visible;
+        }
+
+        // Предпочтение ChaCha20 в REALITY. Туннель (отдельный процесс) читает v_PreferChaCha
+        // из общих настроек пакета при построении ClientHello — см. RealityTls13Stream.
+        private void PreferChaChaToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_initingSettings) return;
+            try
+            {
+                Windows.Storage.ApplicationData.Current.LocalSettings.Values["v_PreferChaCha"] = PreferChaChaToggle.IsOn;
+            }
+            catch { }
         }
 
         private void AboutBackBtn_Click(object sender, RoutedEventArgs e)
