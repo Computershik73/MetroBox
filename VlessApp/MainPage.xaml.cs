@@ -184,6 +184,7 @@ namespace VlessApp
         public MainPage()
         {
             this.InitializeComponent();
+            ApplyLowMemoryVisuals();
 
             IsRedirectingToSettings = false;
             GroupedProfilesCVS.Source = _groupedProfiles;
@@ -3207,6 +3208,30 @@ namespace VlessApp
             {
                 socket.Dispose();
             }
+        }
+
+        // На Lumia с 1 ГБ ОЗУ интерфейс иногда «двоится»: поверх экрана остаются копии прошлых
+        // кадров со сдвигом (после прокрутки, свайпа строки, анимации окна). Причина — фон окна
+        // держался только на полноэкранных градиентах, а W10M растеризует градиент в отдельную
+        // текстуру; когда видеопамяти (она общая с ОЗУ) не хватает, текстура не отрисовывается
+        // и в кадре остаётся дыра со старым содержимым. Сплошной цвет рисуется без текстуры,
+        // поэтому под градиентами теперь всегда сплошной фон (Page и Frame), а на устройствах
+        // с малым лимитом памяти градиенты заменяются сплошным цветом совсем — их разница
+        // (#090D1C → #12172B) на глаз почти не видна, зато минус две текстуры по ~3.7 МБ.
+        private const ulong LowMemoryLimitBytes = 512UL * 1024 * 1024; // 1 ГБ ОЗУ → лимит ~390 МБ
+
+        private void ApplyLowMemoryVisuals()
+        {
+            ulong limit = 0;
+            try { limit = Windows.System.MemoryManager.AppMemoryUsageLimit; } catch { }
+            bool low = limit > 0 && limit < LowMemoryLimitBytes;
+            AppLog.W($"[UI] Лимит памяти приложения: {limit / (1024 * 1024)} МБ" +
+                     (low ? " — мало, градиенты фона заменены сплошным цветом." : "."));
+            if (!low) return;
+
+            var solid = new SolidColorBrush(Color.FromArgb(0xFF, 0x0D, 0x12, 0x23)); // середина градиента
+            PageRoot.Background = solid;
+            AboutPageGrid.Background = solid;
         }
 
         private bool _initingSettings;

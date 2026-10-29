@@ -3,7 +3,8 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="using:VlessApp"
-    RequestedTheme="Dark">
+    RequestedTheme="Dark"
+    Background="#090D1C">
 
         <Page.Resources>
             <CollectionViewSource x:Name="GroupedProfilesCVS" IsSourceGrouped="True"/>
@@ -76,8 +77,10 @@
             </Style>
         </Page.Resources>
 
-        <!-- Тёмно-синий градиент подложки -->
-        <Grid>
+        <!-- Тёмно-синий градиент подложки. На телефонах с 1 ГБ ОЗУ он заменяется сплошным
+             цветом (ApplyLowMemoryVisuals): полноэкранный градиент — отдельная текстура, и при
+             нехватке памяти W10M её не рисует, а сквозь дыру видны старые кадры. -->
+        <Grid x:Name="PageRoot">
             <Grid.Background>
                 <LinearGradientBrush StartPoint="0.5,0" EndPoint="0.5,1">
                     <GradientStop Color="#090D1C" Offset="0.0"/>
@@ -362,7 +365,7 @@
                         <StackPanel>
                             <!-- Название приложения (MetroBox) -->
                             <TextBlock Text="MetroBox" FontSize="28" FontWeight="Bold" Foreground="#3B82F6" HorizontalAlignment="Center"/>
-                            <TextBlock Text="Версия 1.5.0.7" FontSize="12" Foreground="#6B7280" HorizontalAlignment="Center" Margin="0,4,0,20"/>
+                            <TextBlock Text="Версия 1.5.0.8" FontSize="12" Foreground="#6B7280" HorizontalAlignment="Center" Margin="0,4,0,20"/>
 
                             <!-- Описание -->
                             <TextBlock Text="Современный клиент VLESS VPN для устройств под управлением Windows 10 Mobile." 

@@ -222,7 +222,13 @@ namespace VlessApp
 
             if (rootFrame == null)
             {
-                rootFrame = new Frame();
+                // Сплошной фон под всем окном: без него на Lumia с 1 ГБ ОЗУ при нехватке памяти
+                // в кадре оставались дыры со старым содержимым (см. MainPage.ApplyLowMemoryVisuals).
+                rootFrame = new Frame
+                {
+                    Background = new Windows.UI.Xaml.Media.SolidColorBrush(
+                        Windows.UI.Color.FromArgb(0xFF, 0x09, 0x0D, 0x1C))
+                };
                 rootFrame.NavigationFailed += OnNavigationFailed;
 
                 if (e.PreviousExecutionState == ApplicationExecutionState.Terminated)
