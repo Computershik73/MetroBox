@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Самотест Hysteria 2 на ПК: векторы RFC и взаимодействие нашего QUIC-клиента
+       с MsQuic (System.Net.Quic) — независимой реализацией QUIC/TLS 1.3 от Microsoft.
+       Запуск: dotnet run -project tools/Hy2SelfTest -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <NoWarn>CA2252;CA1416;SYSLIB0057</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ProtoShared\ProtoShared.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -125,10 +125,14 @@
     <Compile Include="FileLog.cs" />
     <Compile Include="AwgConfig.cs" />
     <Compile Include="ChainStream.cs" />
+    <Compile Include="Curve25519.cs" />
     <Compile Include="AwgCrypto.cs" />
     <Compile Include="AwgEngine.cs" />
     <Compile Include="AwgTunnel.cs" />
     <Compile Include="GrpcFramer.cs" />
+    <Compile Include="Http3.cs" />
+    <Compile Include="Hy2Direct.cs" />
+    <Compile Include="Hysteria2.cs" />
     <Compile Include="H2Mux.cs" />
     <Compile Include="LiveTile.cs" />
     <Compile Include="Http2Conn.cs" />
@@ -138,6 +142,9 @@
     <Compile Include="ProtoBackendWinRt.cs" />
     <Compile Include="ProtoCodecs.cs" />
     <Compile Include="ProtoCrypto.cs" />
+    <Compile Include="QuicConnection.cs" />
+    <Compile Include="QuicCore.cs" />
+    <Compile Include="QuicTls.cs" />
     <Compile Include="SsConnection.cs" />
     <Compile Include="TunnelContract.cs" />
     <Compile Include="Vision.cs" />

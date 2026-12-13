@@ -113,7 +113,8 @@ namespace VlessApp
             // ни пароля — профиль импортировался бы, но соединение не поднималось.
             s["v_SsMethod"] = p.IsShadowsocks ? (p.Method ?? "") : "";
             // Пароль нужен и Trojan (хеш SHA-224 от него — его «ключ»), ключ прежний.
-            s["v_SsPassword"] = (p.IsShadowsocks || p.IsTrojan) ? (p.Password ?? "") : "";
+            s["v_SsPassword"] = (p.IsShadowsocks || p.IsTrojan || p.IsHysteria2) ? (p.Password ?? "") : "";
+            s["v_ObfsPassword"] = p.IsHysteria2 ? (p.ObfsPassword ?? "") : "";
             // Протокол поверх транспорта: "" — VLESS, "trojan", "vmess" (см. VlessConfig.Protocol).
             s["v_Protocol"] = p.Protocol ?? "";
             s["v_SsPrefix"] = p.IsShadowsocks ? (p.SsPrefix ?? "") : "";

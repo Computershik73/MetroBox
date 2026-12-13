@@ -882,6 +882,7 @@ namespace VlessApp
                                  : p.IsAmneziaWg ? "amneziawg"
                                  : p.IsTrojan ? "trojan"
                                  : p.IsVmess ? "vmess"
+                                 : p.IsHysteria2 ? "hysteria2"
                                  : "vless";
                     details = string.IsNullOrEmpty(p.Address) ? proto : $"{proto} · {p.Address}";
                 }
@@ -1460,6 +1461,7 @@ namespace VlessApp
                 && SameText(a.Uuid, b.Uuid, false) && SameText(a.Password, b.Password, false)
                 && SameText(a.Method, b.Method, true) && SameText(a.Type, b.Type, true)
                 && SameText(a.Protocol ?? "", b.Protocol ?? "", true)
+                && SameText(a.ObfsPassword ?? "", b.ObfsPassword ?? "", false)
                 && SameText(a.Security, b.Security, true) && SameText(a.Path, b.Path, false)
                 && SameText(a.Flow, b.Flow, true) && SameText(a.PublicKey, b.PublicKey, false)
                 && SameText(a.ShortId, b.ShortId, false) && SameText(a.Mode, b.Mode, true)
@@ -2482,6 +2484,19 @@ namespace VlessApp
                 return $"ss://{userInfo}@{p.Address}:{p.Port}/{query}#{Uri.EscapeDataString(p.Name)}";
             }
             if (p.IsVmess) return ReconstructVmessUrl(p);
+            if (p.IsHysteria2)
+            {
+                var hq = new List<string>();
+                if (!string.IsNullOrEmpty(p.Sni)) hq.Add("sni=" + Uri.EscapeDataString(p.Sni));
+                if (!string.IsNullOrEmpty(p.ObfsPassword))
+                {
+                    hq.Add("obfs=salamander");
+                    hq.Add("obfs-password=" + Uri.EscapeDataString(p.ObfsPassword));
+                }
+                string host = p.Address != null && p.Address.Contains(":") ? "[" + p.Address + "]" : p.Address;
+                return $"hysteria2://{Uri.EscapeDataString(p.Password ?? "")}@{host}:{p.Port}/" +
+                       (hq.Count > 0 ? "?" + string.Join("&", hq) : "") + $"#{Uri.EscapeDataString(p.Name ?? "")}";
+            }
             // Ссылка обязана пережить цикл «поделиться → импортировать обратно»: любое
             // потерянное поле молча меняет профиль. Так терялся flow — профиль с
             // xtls-rprx-vision после реимпорта становился обычным и уходил в MUX-режим
@@ -2567,6 +2582,17 @@ namespace VlessApp
             if (p.IsAmneziaWg) return p.AwgConfig ?? "";
             if (p.IsShadowsocks)
                 return $"{{\n  \"server\": \"{p.Address}\",\n  \"server_port\": {p.Port},\n  \"method\": \"{p.Method}\",\n  \"password\": \"{p.Password}\"\n}}";
+            if (p.IsHysteria2)
+                return "{\n  " + string.Join(",\n  ", new[]
+                {
+                    JsonField("protocol", "hysteria2"),
+                    JsonField("server", p.Address),
+                    "\"port\": " + p.Port,
+                    JsonField("password", p.Password),
+                    JsonField("sni", p.Sni),
+                    JsonField("obfs", string.IsNullOrEmpty(p.ObfsPassword) ? "" : "salamander"),
+                    JsonField("obfs_password", p.ObfsPassword)
+                }) + "\n}";
             if (p.IsTrojan || p.IsVmess)
             {
                 string secret = p.IsTrojan
@@ -3228,6 +3254,13 @@ namespace VlessApp
             if (profile.IsAmneziaWg)
             {
                 profile.CleanPingText = "WireGuard";
+                return;
+            }
+            // Hysteria 2 работает по UDP (QUIC): TCP на этот порт обычно никто не слушает,
+            // и проба показала бы «Таймаут» у живого сервера.
+            if (profile.IsHysteria2)
+            {
+                profile.CleanPingText = "QUIC";
                 return;
             }
             if (string.IsNullOrEmpty(profile.Address) || profile.Port <= 0)

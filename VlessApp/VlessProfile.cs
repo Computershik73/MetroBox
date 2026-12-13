@@ -27,6 +27,8 @@ namespace VlessApp
         // "trojan", "vmess". Транспорт для них, как и у VLESS, лежит в Type. Пароль Trojan —
         // в Password, UUID VMess — в Uuid, шифр тела VMess из ссылки — в Method.
         [DataMember] public string Protocol { get; set; } = "";
+        // Hysteria 2: пароль обфускации Salamander (obfs-password); пусто — без обфускации.
+        [DataMember] public string ObfsPassword { get; set; } = "";
         [DataMember] public string Security { get; set; } = "reality";
         [DataMember] public string Flow { get; set; }
         [DataMember] public string Sni { get; set; }
@@ -157,6 +159,9 @@ namespace VlessApp
         [IgnoreDataMember]
         public bool IsVmess => string.Equals(Protocol, "vmess", StringComparison.OrdinalIgnoreCase);
 
+        [IgnoreDataMember]
+        public bool IsHysteria2 => string.Equals(Protocol, "hysteria2", StringComparison.OrdinalIgnoreCase);
+
         private string _pingText = "";
         public string PingText
         {
@@ -229,6 +234,8 @@ namespace VlessApp
                 ? "AMNEZIAWG"
                 : IsShadowsocks
                     ? $"SHADOWSOCKS / {Up(Method)}"
+                : IsHysteria2
+                    ? "HYSTERIA2 / QUIC" + (string.IsNullOrEmpty(ObfsPassword) ? "" : " / SALAMANDER")
                     : $"{(IsTrojan ? "TROJAN" : IsVmess ? "VMESS" : "VLESS")} / {Up(Type)} / {Up(Security)}";
 
         [IgnoreDataMember]
@@ -306,8 +313,6 @@ namespace VlessApp
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             { "hysteria",  "протокол Hysteria не реализован (нужен QUIC/UDP)" },
-            { "hysteria2", "протокол Hysteria2 не реализован (нужен QUIC/UDP)" },
-            { "hy2",       "протокол Hysteria2 не реализован (нужен QUIC/UDP)" },
             { "tuic",      "протокол TUIC не реализован (нужен QUIC/UDP)" },
             { "anytls",    "протокол AnyTLS не реализован" },
             { "shadowtls", "протокол ShadowTLS не реализован" },
@@ -338,7 +343,7 @@ namespace VlessApp
         // Транспорт, который мы не умеем: возвращает причину либо null, если всё в порядке.
         public static string WhyUnsupportedTransport(VlessProfile p)
         {
-            if (p == null || p.IsShadowsocks || p.IsAmneziaWg) return null;
+            if (p == null || p.IsShadowsocks || p.IsAmneziaWg || p.IsHysteria2) return null;
             string t = (p.Type ?? "tcp").Trim();
             if (SupportedVlessTypes.Contains(t)) return null;
             if (string.Equals(t, "httpupgrade", StringComparison.OrdinalIgnoreCase))
@@ -360,7 +365,7 @@ namespace VlessApp
         // здесь для tcp ошибочно требовался REALITY.
         public static string WhySecurityWontWork(VlessProfile p)
         {
-            if (p == null || p.IsShadowsocks || p.IsAmneziaWg) return null;
+            if (p == null || p.IsShadowsocks || p.IsAmneziaWg || p.IsHysteria2) return null;
             string sec = (p.Security ?? "").Trim().ToLowerInvariant();
             string type = (p.Type ?? "tcp").Trim().ToLowerInvariant();
             bool ws = type == "ws" || type == "websocket";
@@ -383,6 +388,12 @@ namespace VlessApp
             var sb = new StringBuilder();
             if (p.IsAmneziaWg) { sb.Append("amneziawg"); }
             else if (p.IsShadowsocks) { sb.Append("shadowsocks method=").Append(p.Method ?? "?"); }
+            else if (p.IsHysteria2)
+            {
+                sb.Append("hysteria2");
+                if (!string.IsNullOrEmpty(p.Sni)) sb.Append(" sni=").Append(p.Sni);
+                if (!string.IsNullOrEmpty(p.ObfsPassword)) sb.Append(" obfs=salamander");
+            }
             else
             {
                 sb.Append(p.IsTrojan ? "trojan" : p.IsVmess ? "vmess" : "vless")
@@ -552,6 +563,7 @@ namespace VlessApp
         // разбираются своими ветками — у них свой формат и свои проверки.
         public static VlessProfile ParseLink(string s)
         {
+            if (IsHysteria2Link(s)) return ParseHysteria2(s);
             if (IsTrojanLink(s)) return ParseTrojan(s);
             if (IsVmessLink(s)) return ParseVmess(s);
             return Parse(s);
@@ -565,6 +577,103 @@ namespace VlessApp
         public static bool IsVmessLink(string s)
         {
             return !string.IsNullOrEmpty(s) && s.TrimStart().StartsWith("vmess://", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsHysteria2Link(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            string t = s.TrimStart();
+            return t.StartsWith("hysteria2://", StringComparison.OrdinalIgnoreCase) ||
+                   t.StartsWith("hy2://", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // hysteria2://[пароль@]хост[:порт][/]?sni=…&obfs=salamander&obfs-password=…&insecure=1#имя
+        // Разбор вручную: System.Uri не примет порт-диапазон для «прыжков» (443,5000-6000).
+        // Берём первый порт — сервер слушает весь диапазон, прыжки просто не используются.
+        public static VlessProfile ParseHysteria2(string url)
+        {
+            if (!IsHysteria2Link(url)) return null;
+            try
+            {
+                string s = url.Trim();
+                s = s.Substring(s.IndexOf("://", StringComparison.Ordinal) + 3);
+                string name = "Hysteria2";
+                int hash = s.IndexOf('#');
+                if (hash >= 0) { name = Uri.UnescapeDataString(s.Substring(hash + 1)); s = s.Substring(0, hash); }
+                string query = "";
+                int q = s.IndexOf('?');
+                if (q >= 0) { query = s.Substring(q + 1); s = s.Substring(0, q); }
+                s = s.TrimEnd('/');
+                string auth = "";
+                int at = s.LastIndexOf('@');
+                if (at >= 0) { auth = Uri.UnescapeDataString(s.Substring(0, at)); s = s.Substring(at + 1); }
+
+                string host, portSpec = "443";
+                if (s.StartsWith("["))
+                {
+                    int rb = s.IndexOf(']');
+                    host = s.Substring(1, rb - 1);
+                    if (rb + 1 < s.Length && s[rb + 1] == ':') portSpec = s.Substring(rb + 2);
+                }
+                else
+                {
+                    int colon = s.IndexOf(':');
+                    if (colon >= 0) { host = s.Substring(0, colon); portSpec = s.Substring(colon + 1); }
+                    else host = s;
+                }
+                int port = 0, i = 0;
+                while (i < portSpec.Length && char.IsDigit(portSpec[i])) port = port * 10 + (portSpec[i++] - '0');
+                if (port <= 0 || port > 65535) port = 443;
+                if (i < portSpec.Length)
+                    AppLog.W("    порт «" + portSpec + "» — диапазон для прыжков портов; используется " + port);
+
+                var profile = new VlessProfile
+                {
+                    Protocol = "hysteria2",
+                    Password = auth,
+                    Uuid = "",
+                    Address = host,
+                    Port = port,
+                    Type = "quic",
+                    Security = "tls",
+                    Name = string.IsNullOrWhiteSpace(name) ? "Hysteria2" : name
+                };
+
+                var ignoredKeys = new List<string>();
+                string obfs = "";
+                foreach (var pair in query.Split(new[] { '&' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var kv = pair.Split(new[] { '=' }, 2);
+                    string key = kv[0].ToLowerInvariant();
+                    string val = kv.Length == 2 ? Uri.UnescapeDataString(kv[1]) : "";
+                    switch (key)
+                    {
+                        case "sni": profile.Sni = val; break;
+                        case "obfs": obfs = val; break;
+                        case "obfs-password": profile.ObfsPassword = val; break;
+                        case "insecure":
+                        case "pinsha256":
+                        case "mport":
+                            break;                            // сертификат и так не проверяется; прыжки не делаем
+                        default: ignoredKeys.Add(key); break;
+                    }
+                }
+                if (obfs.Length > 0 && !string.Equals(obfs, "salamander", StringComparison.OrdinalIgnoreCase))
+                {
+                    AppLog.W("    ВНИМАНИЕ: обфускация «" + obfs + "» не поддерживается (есть только salamander)");
+                    profile.ObfsPassword = "";
+                }
+                if (obfs.Length == 0) profile.ObfsPassword = "";
+                if (string.IsNullOrEmpty(profile.Sni) && !IsIpLiteral(profile.Address)) profile.Sni = profile.Address;
+                if (ignoredKeys.Count > 0)
+                    AppLog.W("    параметры ссылки, которые приложение не читает: " + string.Join(", ", ignoredKeys));
+                return string.IsNullOrEmpty(profile.Address) ? null : profile;
+            }
+            catch (Exception ex)
+            {
+                AppLog.W("  hysteria2://-ссылка не разобралась: " + ex.Message);
+                return null;
+            }
         }
 
         private static bool IsIpLiteral(string host)
@@ -1350,6 +1459,8 @@ namespace VlessApp
                 decodedText.IndexOf("ssconf://", StringComparison.OrdinalIgnoreCase) < 0 &&
                 decodedText.IndexOf("trojan://", StringComparison.OrdinalIgnoreCase) < 0 &&
                 decodedText.IndexOf("vmess://", StringComparison.OrdinalIgnoreCase) < 0 &&
+                decodedText.IndexOf("hysteria2://", StringComparison.OrdinalIgnoreCase) < 0 &&
+                decodedText.IndexOf("hy2://", StringComparison.OrdinalIgnoreCase) < 0 &&
                 !decodedText.StartsWith("[") && !decodedText.StartsWith("{"))
             {
                 string cleanData = decodedText.Replace("\n", "").Replace("\r", "").Replace(" ", "");
@@ -1482,6 +1593,8 @@ namespace VlessApp
                     Skip("trojan", "ссылка не разобралась: нет пароля или адреса");
                 else if (scheme.Equals("vmess", StringComparison.OrdinalIgnoreCase))
                     Skip("vmess", "ссылка не разобралась: нет UUID или адреса, либо внутри не JSON v2rayN");
+                else if (scheme.Equals("hysteria2", StringComparison.OrdinalIgnoreCase) || scheme.Equals("hy2", StringComparison.OrdinalIgnoreCase))
+                    Skip(scheme, "ссылка не разобралась: нет адреса сервера");
                 else if (scheme.StartsWith("<"))
                     Skip("текст", "строка без схемы «xxx://» — не ссылка на сервер");
                 else

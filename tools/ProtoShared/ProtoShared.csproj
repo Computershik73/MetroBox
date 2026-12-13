@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Общий код протоколов, собранный на ПК из ТЕХ ЖЕ файлов, что идут в задачу VPN.
+       C# 7.3 — как в UWP-проекте: новый синтаксис в общих файлах всплывает здесь.
+       Тесты (Hy2SelfTest) — отдельно, им нужен современный C# для System.Net.Quic. -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <RootNamespace>VlessVpnTask</RootNamespace>
+    <NoWarn>CS0649</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Hy2SelfTest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\VlessVpnTask\ProtoCrypto.cs" Link="Shared\ProtoCrypto.cs" />
+    <Compile Include="..\..\VlessVpnTask\ProtoCodecs.cs" Link="Shared\ProtoCodecs.cs" />
+    <Compile Include="..\..\VlessVpnTask\Curve25519.cs" Link="Shared\Curve25519.cs" />
+    <Compile Include="..\..\VlessVpnTask\QuicCore.cs" Link="Shared\QuicCore.cs" />
+    <Compile Include="..\..\VlessVpnTask\QuicTls.cs" Link="Shared\QuicTls.cs" />
+    <Compile Include="..\..\VlessVpnTask\QuicConnection.cs" Link="Shared\QuicConnection.cs" />
+    <Compile Include="..\..\VlessVpnTask\Http3.cs" Link="Shared\Http3.cs" />
+    <Compile Include="..\..\VlessVpnTask\Hysteria2.cs" Link="Shared\Hysteria2.cs" />
+  </ItemGroup>
+
+</Project>

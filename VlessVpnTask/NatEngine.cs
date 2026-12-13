@@ -790,7 +790,8 @@ public void SignalStop()
             }
 
             IDirectConn conn = isSs ? (IDirectConn)new SsConnection(connCfg)
-                                    : new VlessConnection(connCfg, Channel);
+                             : connCfg.IsHysteria2 ? (IDirectConn)new Hy2DirectConn(connCfg)
+                             : new VlessConnection(connCfg, Channel);
             if (chainOuter != null)
             {
                 ((VlessConnection)conn).UseChainTransport(chainOuter);

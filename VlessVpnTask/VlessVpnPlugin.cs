@@ -70,6 +70,7 @@ namespace VlessVpnTask
         // Протокол поверх транспорта: "" — VLESS (как у всех профилей до появления поля),
         // "trojan", "vmess". Транспорт при этом остаётся в Type (tcp/ws/grpc/xhttp).
         public string Protocol { get; set; } = "";
+        public string ObfsPassword { get; set; } = "";   // Hysteria 2: пароль обфускации Salamander
 
         // Shadowsocks / Outline; Password — ещё и пароль Trojan
         public string Method { get; set; } = "";     // шифр AEAD
@@ -127,6 +128,7 @@ namespace VlessVpnTask
 
         public bool IsTrojan => string.Equals(Protocol, "trojan", StringComparison.OrdinalIgnoreCase);
         public bool IsVmess => string.Equals(Protocol, "vmess", StringComparison.OrdinalIgnoreCase);
+        public bool IsHysteria2 => string.Equals(Protocol, "hysteria2", StringComparison.OrdinalIgnoreCase);
 
         // Trojan/VMess: свой протокольный кодек поверх общих транспортов VlessConnection
         // (см. ProtoCodecs), только direct-режим — mux.cool и Vision у них нет.
@@ -138,7 +140,8 @@ namespace VlessVpnTask
             string.Equals((Flow ?? "").Trim(), "xtls-rprx-vision", StringComparison.OrdinalIgnoreCase)
             && !IsWs && !IsXhttp && !IsGrpc && !HasProtoCodec;
 
-        public string ProtocolLabel => IsTrojan ? "Trojan" : IsVmess ? "VMess" : IsShadowsocks ? "Shadowsocks" : "VLESS";
+        public string ProtocolLabel => IsTrojan ? "Trojan" : IsVmess ? "VMess" : IsHysteria2 ? "Hysteria2"
+                                     : IsShadowsocks ? "Shadowsocks" : "VLESS";
 
         public string EffectiveXhttpMode
         {
@@ -553,6 +556,7 @@ namespace VlessVpnTask
             // от холодного старта важно — при нём DNS спрашивать бесполезно.
             bool restartOverLiveTun = staleNat != null || staleAwg != null;
             try { H2MuxRegistry.Reset(); } catch { }
+            try { Hy2Pool.Reset(); } catch { }
 
             // Защита от воскрешения. Плагин сам гасит сеанс, когда закрыли приложение, и
             // если система не прислала Disconnect, останавливает канал сам. По образцу
@@ -633,6 +637,7 @@ namespace VlessVpnTask
                     Password = (localSettings.Values["v_SsPassword"] as string) ?? "",
                     SsPrefix = (localSettings.Values["v_SsPrefix"] as string) ?? "",
                     Protocol = (localSettings.Values["v_Protocol"] as string) ?? "",
+                    ObfsPassword = (localSettings.Values["v_ObfsPassword"] as string) ?? "",
                     ChainExitHost = (localSettings.Values["v_ChainExitHost"] as string) ?? "",
                     ChainExitPort = localSettings.Values["v_ChainExitPort"] is int
                         ? (int)localSettings.Values["v_ChainExitPort"] : 0,
@@ -740,7 +745,7 @@ namespace VlessVpnTask
                 // gRPC — как xhttp stream-one: каждый поток — свой стрим общего H2-туннеля.
                 // Trojan/VMess — свой протокол на каждое соединение (mux.cool у них нет).
                 bool direct = _config.IsXhttp || _config.IsWs || _config.IsVision || _config.IsShadowsocks || _config.IsGrpc
-                              || _config.HasProtoCodec;
+                              || _config.HasProtoCodec || _config.IsHysteria2;
 
                 FileLog.Important($"[VPN PLUGIN] Протокол: {_config.ProtocolLabel}. Выбран режим: " +
                                   $"{(direct ? "DIRECT (shadowsocks/trojan/vmess/xhttp/grpc/ws/vision без mux)" : "MUX")}");
@@ -793,6 +798,9 @@ namespace VlessVpnTask
                 else
                 {
                     FileLog.Important("[VPN PLUGIN] DIRECT-режим (xhttp без mux): соединения открываются по требованию, пред-канал не нужен.");
+                    // Hysteria 2: одно QUIC-соединение на все потоки — поднимаем его заранее, в фоне,
+                    // чтобы первое соединение приложения не ждало рукопожатие QUIC и авторизацию.
+                    if (_config.IsHysteria2) { var warm = Hy2Pool.GetAsync(_config); }
                 }
 
                 ThrowIfConnectCancelled(ct);
@@ -979,6 +987,7 @@ namespace VlessVpnTask
             StopAppWatch();
 
             try { H2MuxRegistry.Reset(); } catch { }
+            try { Hy2Pool.Reset(); } catch { }
             try { _awgEngine?.SignalStop(); } catch { }
             _awgEngine = null;
 
@@ -1529,6 +1538,7 @@ namespace VlessVpnTask
                                _config.IsShadowsocks ? "shadowsocks" :
                                _config.IsTrojan ? "trojan" :
                                _config.IsVmess ? "vmess" :
+                               _config.IsHysteria2 ? "hysteria2" :
                                (_config.Type ?? "").ToLowerInvariant() == "amneziawg" ? "amneziawg" :
                                (_config.Type ?? "").ToLowerInvariant() == "wireguard" ? "wireguard" :
                                "vless";
@@ -1972,6 +1982,7 @@ namespace VlessVpnTask
                 {
                     FileLog.Important("[WATCHDOG] Пересоздаю соединения, не дожидаясь пользователя.");
                     try { H2MuxRegistry.Reset(); } catch { }
+                    try { Hy2Pool.Reset(); } catch { }
                     try { _natEngine?.ResetForNetworkChange(); } catch { }
                     _probeFails = 0;
                 }
@@ -2108,6 +2119,7 @@ namespace VlessVpnTask
             // Общие H2-туннели держат сокеты на старом интерфейсе — гасим весь пул,
             // иначе новые потоки цеплялись бы к мёртвым туннелям.
             try { H2MuxRegistry.Reset(); } catch { }
+            try { Hy2Pool.Reset(); } catch { }
             try { _natEngine?.ResetForNetworkChange(); } catch { }
 
             // AmneziaWG: UDP-сокет привязан к исчезнувшему адресу, поэтому туннель
