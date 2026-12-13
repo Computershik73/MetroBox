@@ -288,19 +288,28 @@ namespace VlessVpnTask
         public async Task<H2Stream> OpenStreamAsync()
         {
             if (_dead) return null;
-            int id;
             int initWin;
             H2Stream st;
             lock (_winLock) { initWin = _curInit; }
-            lock (_smapLock)
+            // Номер потока выдаём и HEADERS пишем под ОДНОЙ блокировкой записи. По RFC 7540
+            // §5.1.1 новый поток обязан иметь номер больше всех уже открытых. Раньше номер
+            // брался под _smapLock, а HEADERS писались позже, в очереди на _wlock: два
+            // одновременных открытия уходили на провод в обратном порядке (617 раньше 615),
+            // сервер отвечал GOAWAY PROTOCOL_ERROR и рвал туннель — а с ним все соединения.
+            await _wlock.WaitAsync();
+            try
             {
-                if (_dead) return null;
-                id = _nextId; _nextId += 2;
-                st = new H2Stream(this, id, initWin);
-                _streams[id] = st;
-                if (_reserved > 0) _reserved--;
+                lock (_smapLock)
+                {
+                    if (_dead) return null;
+                    int id = _nextId; _nextId += 2;
+                    st = new H2Stream(this, id, initWin);
+                    _streams[id] = st;
+                    if (_reserved > 0) _reserved--;
+                }
+                await WriteFramesLockedAsync(BuildHeaders(st.Id));
             }
-            await WriteFramesAsync(BuildHeaders(id));
+            finally { _wlock.Release(); }
             if (_dead) { st.MarkClosed(); return null; }
             return st;
         }
@@ -404,6 +413,14 @@ namespace VlessVpnTask
         {
             if (frames == null || frames.Length == 0 || _dead) return;
             await _wlock.WaitAsync();
+            try { await WriteFramesLockedAsync(frames); }
+            finally { _wlock.Release(); }
+        }
+
+        // Запись при уже взятой _wlock (её держит вызывающий).
+        private async Task WriteFramesLockedAsync(byte[] frames)
+        {
+            if (frames == null || frames.Length == 0 || _dead) return;
             try
             {
                 byte[] toSend = _reality != null ? _reality.EncryptRecord(frames) : frames;
@@ -416,7 +433,6 @@ namespace VlessVpnTask
                 _dead = true;
                 SignalWindow();
             }
-            finally { _wlock.Release(); }
         }
 
         // ===== насос чтения (демультиплексор) =====
