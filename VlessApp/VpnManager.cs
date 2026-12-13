@@ -112,7 +112,10 @@ namespace VlessApp
             // Shadowsocks/Outline: без этих трёх ключей фоновая задача не знает ни шифра,
             // ни пароля — профиль импортировался бы, но соединение не поднималось.
             s["v_SsMethod"] = p.IsShadowsocks ? (p.Method ?? "") : "";
-            s["v_SsPassword"] = p.IsShadowsocks ? (p.Password ?? "") : "";
+            // Пароль нужен и Trojan (хеш SHA-224 от него — его «ключ»), ключ прежний.
+            s["v_SsPassword"] = (p.IsShadowsocks || p.IsTrojan) ? (p.Password ?? "") : "";
+            // Протокол поверх транспорта: "" — VLESS, "trojan", "vmess" (см. VlessConfig.Protocol).
+            s["v_Protocol"] = p.Protocol ?? "";
             s["v_SsPrefix"] = p.IsShadowsocks ? (p.SsPrefix ?? "") : "";
             // Адрес TUN-интерфейса, по которому интерфейс понимает, что туннель поднят.
             s["v_TunIp"] = p.IsAmneziaWg ? (AwgAddressOf(p.AwgConfig) ?? "") : "11.16.1.1";

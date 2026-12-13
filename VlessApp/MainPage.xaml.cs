@@ -880,6 +880,8 @@ namespace VlessApp
                 {
                     string proto = p.IsShadowsocks ? "shadowsocks"
                                  : p.IsAmneziaWg ? "amneziawg"
+                                 : p.IsTrojan ? "trojan"
+                                 : p.IsVmess ? "vmess"
                                  : "vless";
                     details = string.IsNullOrEmpty(p.Address) ? proto : $"{proto} · {p.Address}";
                 }
@@ -1457,6 +1459,7 @@ namespace VlessApp
                 && SameText(a.Host, b.Host, true) && SameText(a.AmneziaExitHost, b.AmneziaExitHost, true)
                 && SameText(a.Uuid, b.Uuid, false) && SameText(a.Password, b.Password, false)
                 && SameText(a.Method, b.Method, true) && SameText(a.Type, b.Type, true)
+                && SameText(a.Protocol ?? "", b.Protocol ?? "", true)
                 && SameText(a.Security, b.Security, true) && SameText(a.Path, b.Path, false)
                 && SameText(a.Flow, b.Flow, true) && SameText(a.PublicKey, b.PublicKey, false)
                 && SameText(a.ShortId, b.ShortId, false) && SameText(a.Mode, b.Mode, true)
@@ -2478,6 +2481,7 @@ namespace VlessApp
                     ? "" : "?prefix=" + Uri.EscapeDataString(rawPrefix);
                 return $"ss://{userInfo}@{p.Address}:{p.Port}/{query}#{Uri.EscapeDataString(p.Name)}";
             }
+            if (p.IsVmess) return ReconstructVmessUrl(p);
             // Ссылка обязана пережить цикл «поделиться → импортировать обратно»: любое
             // потерянное поле молча меняет профиль. Так терялся flow — профиль с
             // xtls-rprx-vision после реимпорта становился обычным и уходил в MUX-режим
@@ -2490,7 +2494,7 @@ namespace VlessApp
 
             add("type", p.Type);
             add("security", p.Security);
-            add("encryption", "none");          // в ссылках VLESS поле обязательное
+            if (!p.IsTrojan) add("encryption", "none");  // в ссылках VLESS поле обязательное
             add("sni", p.Sni);
             // PublicKey хранится в обычном base64 (парсер его туда переводит), а в ссылке
             // он должен быть base64url без паддинга — иначе «+» в query другие клиенты
@@ -2505,14 +2509,57 @@ namespace VlessApp
             add("alpn", p.Alpn);
             add("mode", p.Mode);
 
-            // UUID парсер хранит без дефисов; отдаём в каноническом виде — так его
-            // примут и сторонние клиенты.
-            string uuid = p.Uuid;
-            Guid g;
-            if (Guid.TryParseExact(uuid ?? "", "N", out g)) uuid = g.ToString("D");
+            if (p.IsTrojan)
+                return $"trojan://{Uri.EscapeDataString(p.Password ?? "")}@{p.Address}:{p.Port}?{string.Join("&", q)}"
+                     + $"#{Uri.EscapeDataString(p.Name ?? "")}";
 
-            return $"vless://{uuid}@{p.Address}:{p.Port}?{string.Join("&", q)}"
+            return $"vless://{CanonicalUuid(p.Uuid)}@{p.Address}:{p.Port}?{string.Join("&", q)}"
                  + $"#{Uri.EscapeDataString(p.Name ?? "")}";
+        }
+
+        // UUID парсер хранит без дефисов; отдаём в каноническом виде — так его
+        // примут и сторонние клиенты.
+        private static string CanonicalUuid(string uuid)
+        {
+            Guid g;
+            return Guid.TryParseExact(uuid ?? "", "N", out g) ? g.ToString("D") : uuid;
+        }
+
+        // VMess — в формате v2rayN (base64 от JSON): его понимают v2rayN, v2rayNG, Happ,
+        // NekoBox и наш же импорт. Поля — те, что читает ParseVmessV2rayN.
+        private static string ReconstructVmessUrl(VlessProfile p)
+        {
+            string sec = (p.Security ?? "").ToLowerInvariant();
+            var fields = new List<string>
+            {
+                JsonField("v", "2"),
+                JsonField("ps", p.Name),
+                JsonField("add", p.Address),
+                JsonField("port", p.Port.ToString()),
+                JsonField("id", CanonicalUuid(p.Uuid)),
+                JsonField("aid", "0"),
+                JsonField("scy", string.IsNullOrEmpty(p.Method) ? "auto" : p.Method),
+                JsonField("net", string.IsNullOrEmpty(p.Type) ? "tcp" : p.Type),
+                JsonField("type", string.Equals(p.Mode, "multi", StringComparison.OrdinalIgnoreCase) ? "multi" : "none"),
+                JsonField("host", p.Host),
+                JsonField("path", p.Path),
+                JsonField("tls", sec == "tls" || sec == "reality" ? sec : ""),
+                JsonField("sni", p.Sni),
+                JsonField("alpn", p.Alpn)
+            };
+            if (sec == "reality")
+            {
+                fields.Add(JsonField("pbk", string.IsNullOrEmpty(p.PublicKey)
+                    ? "" : p.PublicKey.TrimEnd('=').Replace('+', '-').Replace('/', '_')));
+                fields.Add(JsonField("sid", p.ShortId));
+            }
+            string json = "{" + string.Join(",", fields) + "}";
+            return "vmess://" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(json));
+        }
+
+        private static string JsonField(string key, string value)
+        {
+            return "\"" + key + "\":" + Windows.Data.Json.JsonValue.CreateStringValue(value ?? "").Stringify();
         }
 
         private string ReconstructJson(VlessProfile p)
@@ -2520,6 +2567,24 @@ namespace VlessApp
             if (p.IsAmneziaWg) return p.AwgConfig ?? "";
             if (p.IsShadowsocks)
                 return $"{{\n  \"server\": \"{p.Address}\",\n  \"server_port\": {p.Port},\n  \"method\": \"{p.Method}\",\n  \"password\": \"{p.Password}\"\n}}";
+            if (p.IsTrojan || p.IsVmess)
+            {
+                string secret = p.IsTrojan
+                    ? JsonField("password", p.Password)
+                    : JsonField("uuid", CanonicalUuid(p.Uuid));
+                return "{\n  " + string.Join(",\n  ", new[]
+                {
+                    JsonField("protocol", p.IsTrojan ? "trojan" : "vmess"),
+                    JsonField("server", p.Address),
+                    "\"port\": " + p.Port,
+                    secret,
+                    JsonField("type", p.Type),
+                    JsonField("security", p.Security),
+                    JsonField("sni", p.Sni),
+                    JsonField("host", p.Host),
+                    JsonField("path", p.Path)
+                }) + "\n}";
+            }
             return $"{{\n  \"server\": \"{p.Address}\",\n  \"port\": {p.Port},\n  \"uuid\": \"{p.Uuid}\",\n  \"type\": \"{p.Type}\",\n  \"security\": \"{p.Security}\",\n  \"sni\": \"{p.Sni}\",\n  \"public_key\": \"{p.PublicKey}\",\n  \"short_id\": \"{p.ShortId}\"\n}}";
         }
 

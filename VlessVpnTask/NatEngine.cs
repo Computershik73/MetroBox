@@ -798,7 +798,7 @@ public void SignalStop()
             if (useDomain) conn.ConfigureDirectDomain(c.DnsQueryDomain, port);
             else conn.ConfigureDirectIp(c.DstIp, c.IsIpv6, port);
 
-            string proto = isSs ? "Shadowsocks" : "VLESS";
+            string proto = Config != null ? Config.ProtocolLabel : "VLESS";
             string tgt = useDomain ? c.DnsQueryDomain
                                    : (c.IsIpv6 ? "[v6]" : $"{c.DstIp[0]}.{c.DstIp[1]}.{c.DstIp[2]}.{c.DstIp[3]}");
             FileLog.Important($"[DIRECT] Открываю {proto} к {tgt}:{port} (key {c.Key})");

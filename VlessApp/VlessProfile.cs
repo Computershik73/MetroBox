@@ -23,6 +23,10 @@ namespace VlessApp
         [DataMember] public int Port { get; set; } = 443;
         [DataMember] public string Uuid { get; set; }
         [DataMember] public string Type { get; set; } = "tcp";
+        // Протокол поверх транспорта: пусто — VLESS (так читаются все старые профили),
+        // "trojan", "vmess". Транспорт для них, как и у VLESS, лежит в Type. Пароль Trojan —
+        // в Password, UUID VMess — в Uuid, шифр тела VMess из ссылки — в Method.
+        [DataMember] public string Protocol { get; set; } = "";
         [DataMember] public string Security { get; set; } = "reality";
         [DataMember] public string Flow { get; set; }
         [DataMember] public string Sni { get; set; }
@@ -147,6 +151,12 @@ namespace VlessApp
         public bool IsShadowsocks =>
             string.Equals(Type, "shadowsocks", StringComparison.OrdinalIgnoreCase);
 
+        [IgnoreDataMember]
+        public bool IsTrojan => string.Equals(Protocol, "trojan", StringComparison.OrdinalIgnoreCase);
+
+        [IgnoreDataMember]
+        public bool IsVmess => string.Equals(Protocol, "vmess", StringComparison.OrdinalIgnoreCase);
+
         private string _pingText = "";
         public string PingText
         {
@@ -219,7 +229,7 @@ namespace VlessApp
                 ? "AMNEZIAWG"
                 : IsShadowsocks
                     ? $"SHADOWSOCKS / {Up(Method)}"
-                    : $"VLESS / {Up(Type)} / {Up(Security)}";
+                    : $"{(IsTrojan ? "TROJAN" : IsVmess ? "VMESS" : "VLESS")} / {Up(Type)} / {Up(Security)}";
 
         [IgnoreDataMember]
         public string DetailsText => $"{Address}:{Port}";
@@ -295,8 +305,6 @@ namespace VlessApp
         private static readonly Dictionary<string, string> UnsupportedSchemes =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            { "vmess",     "протокол VMess не реализован" },
-            { "trojan",    "протокол Trojan не реализован" },
             { "hysteria",  "протокол Hysteria не реализован (нужен QUIC/UDP)" },
             { "hysteria2", "протокол Hysteria2 не реализован (нужен QUIC/UDP)" },
             { "hy2",       "протокол Hysteria2 не реализован (нужен QUIC/UDP)" },
@@ -346,25 +354,25 @@ namespace VlessApp
             return "транспорт «" + t + "» неизвестен приложению";
         }
 
-        // Слой шифрования, который движок не поднимет. Обычный TLS сделан только под
-        // WebSocket (свой стек TLS 1.3 в WsTransport); для tcp и xhttp есть лишь REALITY,
-        // поэтому vless+tls за CDN — рабочий в других клиентах — здесь уйдёт открытым
-        // текстом, и сервер его отвергнет. Это не отказ, а пометка в журнале.
+        // Слой шифрования, который движок не поднимет. Это не отказ, а пометка в журнале.
+        // Обычный TLS поднимается своим стеком TLS 1.3 на любом транспорте (tcp — в
+        // VlessConnection, ws — в WsTransport, xhttp/grpc — в общем H2-туннеле); раньше
+        // здесь для tcp ошибочно требовался REALITY.
         public static string WhySecurityWontWork(VlessProfile p)
         {
             if (p == null || p.IsShadowsocks || p.IsAmneziaWg) return null;
             string sec = (p.Security ?? "").Trim().ToLowerInvariant();
             string type = (p.Type ?? "tcp").Trim().ToLowerInvariant();
             bool ws = type == "ws" || type == "websocket";
-            bool xhttp = type == "xhttp" || type == "splithttp";
-            if (sec == "reality") return null;
-            if (sec == "tls")
-                return (ws || xhttp) ? null
-                    : "обычный TLS реализован для WebSocket и XHTTP, а здесь транспорт «" + type + "» — нужен REALITY";
+            if (sec == "reality" || sec == "tls") return null;
             if (sec == "xtls")
                 return "XTLS (старый, до xtls-rprx-vision) не реализован";
             if (sec.Length == 0 || sec == "none")
-                return ws ? null : "у профиля нет слоя шифрования (security=" + (sec.Length == 0 ? "<пусто>" : sec) + "): трафик уйдёт открытым текстом";
+            {
+                // VMess шифрует поток сам — без TLS он штатный, просто заметнее для фильтров.
+                if (p.IsVmess || ws) return null;
+                return "у профиля нет слоя шифрования (security=" + (sec.Length == 0 ? "<пусто>" : sec) + "): трафик уйдёт открытым текстом";
+            }
             return "неизвестный security=«" + sec + "»";
         }
 
@@ -377,7 +385,8 @@ namespace VlessApp
             else if (p.IsShadowsocks) { sb.Append("shadowsocks method=").Append(p.Method ?? "?"); }
             else
             {
-                sb.Append("vless type=").Append(p.Type ?? "tcp")
+                sb.Append(p.IsTrojan ? "trojan" : p.IsVmess ? "vmess" : "vless")
+                  .Append(" type=").Append(p.Type ?? "tcp")
                   .Append(" security=").Append(string.IsNullOrEmpty(p.Security) ? "?" : p.Security);
                 if (!string.IsNullOrEmpty(p.Flow)) sb.Append(" flow=").Append(p.Flow);
                 if (!string.IsNullOrEmpty(p.Sni)) sb.Append(" sni=").Append(p.Sni);
@@ -492,33 +501,7 @@ namespace VlessApp
                     {
                         string key = kv[0].ToLowerInvariant();
                         string val = Uri.UnescapeDataString(kv[1]);
-
-                        switch (key)
-                        {
-                            case "type": profile.Type = val; break;
-                            case "security": profile.Security = val; break;
-                            case "sni": profile.Sni = val; break;
-                            case "sid":
-                            case "shortid": profile.ShortId = val; break;
-                            case "flow": profile.Flow = val; break;
-                            case "path": profile.Path = val; break;
-                            // gRPC: имя сервиса — в том же поле, что и путь у ws/xhttp;
-                            // authority — в поле Host (оно и идёт в :authority запроса).
-                            case "servicename": profile.Path = val; break;
-                            case "authority": profile.Host = val; break;
-                            case "host": profile.Host = val; break;
-                            case "alpn": profile.Alpn = val; break;
-                            case "mode": profile.Mode = val; break;
-                            case "pbk":
-                            case "publickey":
-                                val = val.Replace("-", "+").Replace("_", "/");
-                                while (val.Length % 4 != 0) val += "=";
-                                profile.PublicKey = val;
-                                break;
-                            default:
-                                ignoredKeys.Add(key);
-                                break;
-                        }
+                        if (!ApplyCommonLinkParam(profile, key, val)) ignoredKeys.Add(key);
                     }
                 }
 
@@ -534,6 +517,220 @@ namespace VlessApp
                 AppLog.W("  vless://-ссылка не разобралась: " + ex.Message);
                 return null;
             }
+        }
+
+        // Параметры query, общие у ссылок vless://, trojan:// и URL-формы vmess:// (в xray
+        // они одинаковые). false — ключ здесь неизвестен, решает вызывающий.
+        private static bool ApplyCommonLinkParam(VlessProfile profile, string key, string val)
+        {
+            switch (key)
+            {
+                case "type": profile.Type = val; return true;
+                case "security": profile.Security = val; return true;
+                case "sni": profile.Sni = val; return true;
+                case "sid":
+                case "shortid": profile.ShortId = val; return true;
+                case "flow": profile.Flow = val; return true;
+                case "path": profile.Path = val; return true;
+                // gRPC: имя сервиса — в том же поле, что и путь у ws/xhttp;
+                // authority — в поле Host (оно и идёт в :authority запроса).
+                case "servicename": profile.Path = val; return true;
+                case "authority": profile.Host = val; return true;
+                case "host": profile.Host = val; return true;
+                case "alpn": profile.Alpn = val; return true;
+                case "mode": profile.Mode = val; return true;
+                case "pbk":
+                case "publickey":
+                    profile.PublicKey = NormalizeBase64(val);
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        // Одна ссылка на сервер VLESS / Trojan / VMess. Shadowsocks и AmneziaVPN
+        // разбираются своими ветками — у них свой формат и свои проверки.
+        public static VlessProfile ParseLink(string s)
+        {
+            if (IsTrojanLink(s)) return ParseTrojan(s);
+            if (IsVmessLink(s)) return ParseVmess(s);
+            return Parse(s);
+        }
+
+        public static bool IsTrojanLink(string s)
+        {
+            return !string.IsNullOrEmpty(s) && s.TrimStart().StartsWith("trojan://", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsVmessLink(string s)
+        {
+            return !string.IsNullOrEmpty(s) && s.TrimStart().StartsWith("vmess://", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsIpLiteral(string host)
+        {
+            IPAddress ip;
+            return !string.IsNullOrEmpty(host) && IPAddress.TryParse(host.Trim('[', ']'), out ip);
+        }
+
+        // trojan://пароль@хост:порт?security=tls&sni=…&type=ws&path=…#имя
+        // TLS у Trojan по умолчанию: без него протокол не задумывался. «peer» — старое имя sni.
+        public static VlessProfile ParseTrojan(string url)
+        {
+            if (!IsTrojanLink(url)) return null;
+            try
+            {
+                var uri = new Uri(url.Trim());
+                var profile = new VlessProfile
+                {
+                    Protocol = "trojan",
+                    Password = Uri.UnescapeDataString(uri.UserInfo),
+                    Uuid = "",
+                    Address = uri.Host,
+                    Port = uri.Port > 0 ? uri.Port : 443,
+                    Type = "tcp",
+                    Security = "tls",
+                    Name = string.IsNullOrEmpty(uri.Fragment) ? "Trojan" : Uri.UnescapeDataString(uri.Fragment.TrimStart('#'))
+                };
+
+                var ignoredKeys = new List<string>();
+                string peer = null;
+                foreach (var pair in uri.Query.TrimStart('?').Split(new[] { '&' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var kv = pair.Split(new[] { '=' }, 2);
+                    if (kv.Length != 2) continue;
+                    string key = kv[0].ToLowerInvariant();
+                    string val = Uri.UnescapeDataString(kv[1]);
+                    if (key == "peer") peer = val;
+                    else if (!ApplyCommonLinkParam(profile, key, val)) ignoredKeys.Add(key);
+                }
+                if (string.IsNullOrEmpty(profile.Sni)) profile.Sni = peer;
+                if (string.IsNullOrEmpty(profile.Sni) && !IsIpLiteral(profile.Address)) profile.Sni = profile.Address;
+
+                if (ignoredKeys.Count > 0)
+                    AppLog.W("    параметры ссылки, которые приложение не читает: " + string.Join(", ", ignoredKeys));
+
+                return string.IsNullOrEmpty(profile.Password) || string.IsNullOrEmpty(profile.Address) ? null : profile;
+            }
+            catch (Exception ex)
+            {
+                AppLog.W("  trojan://-ссылка не разобралась: " + ex.Message);
+                return null;
+            }
+        }
+
+        // vmess:// в двух видах:
+        //  • v2rayN — base64 от JSON {"add","port","id","aid","scy","net","type","host","path","tls","sni","alpn","ps"…};
+        //  • URL-форма xray — vmess://uuid@хост:порт?type=…&security=…&encryption=auto#имя.
+        // В base64 нет символа '@', по нему и различаем.
+        public static VlessProfile ParseVmess(string url)
+        {
+            if (!IsVmessLink(url)) return null;
+            string body = url.Trim().Substring("vmess://".Length);
+            try
+            {
+                return body.IndexOf('@') >= 0 ? ParseVmessUrl(url.Trim()) : ParseVmessV2rayN(body);
+            }
+            catch (Exception ex)
+            {
+                AppLog.W("  vmess://-ссылка не разобралась: " + ex.Message);
+                return null;
+            }
+        }
+
+        private static VlessProfile ParseVmessUrl(string url)
+        {
+            var uri = new Uri(url);
+            var profile = new VlessProfile
+            {
+                Protocol = "vmess",
+                Uuid = Uri.UnescapeDataString(uri.UserInfo).Replace("-", ""),
+                Address = uri.Host,
+                Port = uri.Port > 0 ? uri.Port : 443,
+                Type = "tcp",
+                Security = "none",
+                Method = "auto",
+                Name = string.IsNullOrEmpty(uri.Fragment) ? "VMess" : Uri.UnescapeDataString(uri.Fragment.TrimStart('#'))
+            };
+            var ignoredKeys = new List<string>();
+            foreach (var pair in uri.Query.TrimStart('?').Split(new[] { '&' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var kv = pair.Split(new[] { '=' }, 2);
+                if (kv.Length != 2) continue;
+                string key = kv[0].ToLowerInvariant();
+                string val = Uri.UnescapeDataString(kv[1]);
+                if (key == "encryption") profile.Method = val;
+                else if (!ApplyCommonLinkParam(profile, key, val)) ignoredKeys.Add(key);
+            }
+            if (ignoredKeys.Count > 0)
+                AppLog.W("    параметры ссылки, которые приложение не читает: " + string.Join(", ", ignoredKeys));
+            FinishVmess(profile, 0, null);
+            return string.IsNullOrEmpty(profile.Uuid) || string.IsNullOrEmpty(profile.Address) ? null : profile;
+        }
+
+        private static VlessProfile ParseVmessV2rayN(string body)
+        {
+            int hash = body.IndexOf('#');
+            if (hash >= 0) body = body.Substring(0, hash);
+            string json = DecodeBase64Safe(body.Trim());
+            JsonObject o;
+            if (!JsonObject.TryParse(json, out o))
+            {
+                AppLog.W("  vmess://-ссылка: внутри не JSON v2rayN");
+                return null;
+            }
+
+            string tls = GetJsonText(o, "tls").ToLowerInvariant();
+            var profile = new VlessProfile
+            {
+                Protocol = "vmess",
+                Name = string.IsNullOrWhiteSpace(GetJsonText(o, "ps")) ? "VMess" : GetJsonText(o, "ps"),
+                Address = GetJsonText(o, "add"),
+                Port = GetJsonInt(o, "port", 443),
+                Uuid = GetJsonText(o, "id").Replace("-", ""),
+                Method = string.IsNullOrEmpty(GetJsonText(o, "scy")) ? "auto" : GetJsonText(o, "scy"),
+                Type = string.IsNullOrEmpty(GetJsonText(o, "net")) ? "tcp" : GetJsonText(o, "net"),
+                Security = tls == "tls" ? "tls" : tls == "reality" ? "reality" : "none",
+                Host = GetJsonText(o, "host"),
+                Path = GetJsonText(o, "path"),
+                Sni = GetJsonText(o, "sni"),
+                Alpn = GetJsonText(o, "alpn"),
+                PublicKey = NormalizeBase64(GetJsonText(o, "pbk")),
+                ShortId = GetJsonText(o, "sid")
+            };
+            // gRPC у v2rayN: имя сервиса — в "path", режим multi — в "type".
+            string headerType = GetJsonText(o, "type").ToLowerInvariant();
+            if ((profile.Type == "grpc" || profile.Type == "gun") && headerType == "multi") profile.Mode = "multi";
+            FinishVmess(profile, GetJsonInt(o, "aid", 0), headerType);
+            return string.IsNullOrEmpty(profile.Uuid) || string.IsNullOrEmpty(profile.Address) ? null : profile;
+        }
+
+        // Общий хвост разбора VMess: SNI по умолчанию и предупреждения о том, что не поднимется.
+        private static void FinishVmess(VlessProfile p, int alterId, string headerType)
+        {
+            if (string.IsNullOrEmpty(p.Sni) && (p.Security == "tls" || p.Security == "reality"))
+                p.Sni = !string.IsNullOrEmpty(p.Host) ? p.Host : (IsIpLiteral(p.Address) ? "" : p.Address);
+            if (alterId > 0)
+                AppLog.W("    ВНИМАНИЕ: alterId=" + alterId + " — поддерживается только VMess AEAD (alterId 0); " +
+                         "сервер со старым VMess (MD5) запрос не примет");
+            if ((p.Type == "tcp" || p.Type == "raw") && headerType == "http")
+                AppLog.W("    ВНИМАНИЕ: tcp с маскировкой под HTTP (type=http) не реализован — сервер ждёт HTTP-заголовок");
+        }
+
+        // Строка или число из JSON как текст: v2rayN пишет порт и alterId то строкой, то числом.
+        private static string GetJsonText(JsonObject obj, string key)
+        {
+            if (obj == null || !obj.ContainsKey(key)) return "";
+            var v = obj.GetNamedValue(key);
+            if (v.ValueType == JsonValueType.String) return v.GetString() ?? "";
+            if (v.ValueType == JsonValueType.Number) return ((long)v.GetNumber()).ToString();
+            return "";
+        }
+
+        private static int GetJsonInt(JsonObject obj, string key, int def)
+        {
+            int n;
+            return int.TryParse(GetJsonText(obj, key), out n) ? n : def;
         }
 
         // =========================================================================
@@ -1146,9 +1343,13 @@ namespace VlessApp
             // Если это не ссылки vless://ss://ssconf:// и не JSON, пробуем Base64 декодирование.
             // Без проверки на ss:// одиночная ссылка Shadowsocks уходила в base64-декодер
             // и превращалась в мусор — именно поэтому такие ссылки не импортировались.
+            // То же для trojan:// и vmess://: у vmess:// тело само в base64, и декодер
+            // целиком превращал такую ссылку в мусор.
             if (!decodedText.Contains("vless://") &&
                 decodedText.IndexOf("ss://", StringComparison.OrdinalIgnoreCase) < 0 &&
                 decodedText.IndexOf("ssconf://", StringComparison.OrdinalIgnoreCase) < 0 &&
+                decodedText.IndexOf("trojan://", StringComparison.OrdinalIgnoreCase) < 0 &&
+                decodedText.IndexOf("vmess://", StringComparison.OrdinalIgnoreCase) < 0 &&
                 !decodedText.StartsWith("[") && !decodedText.StartsWith("{"))
             {
                 string cleanData = decodedText.Replace("\n", "").Replace("\r", "").Replace(" ", "");
@@ -1202,7 +1403,7 @@ namespace VlessApp
                     {
                         foreach (var innerLine in inner.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
                         {
-                            var hp = Parse(innerLine.Trim());
+                            var hp = ParseLink(innerLine.Trim());
                             if (hp != null) { hp.SubscriptionGroup = groupName; list.Add(hp); }
                         }
                     }
@@ -1258,7 +1459,7 @@ namespace VlessApp
                     continue;
                 }
 
-                var p = Parse(trimmed);
+                var p = ParseLink(trimmed);
                 if (p != null)
                 {
                     p.SubscriptionGroup = groupName;
@@ -1277,6 +1478,10 @@ namespace VlessApp
                 if (unsupported != null) Skip(scheme, unsupported);
                 else if (scheme.Equals("vless", StringComparison.OrdinalIgnoreCase))
                     Skip("vless", "ссылка не разобралась: нет UUID или адреса");
+                else if (scheme.Equals("trojan", StringComparison.OrdinalIgnoreCase))
+                    Skip("trojan", "ссылка не разобралась: нет пароля или адреса");
+                else if (scheme.Equals("vmess", StringComparison.OrdinalIgnoreCase))
+                    Skip("vmess", "ссылка не разобралась: нет UUID или адреса, либо внутри не JSON v2rayN");
                 else if (scheme.StartsWith("<"))
                     Skip("текст", "строка без схемы «xxx://» — не ссылка на сервер");
                 else
@@ -1530,6 +1735,18 @@ namespace VlessApp
                                                 if (profile != null) { list.Add(profile); Report(profile); }
                                                 else Skip("shadowsocks", "outbound не разобрался: нет адреса, шифра или пароля");
                                             }
+                                            else if (string.Equals(proto, "vmess", StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                var profile = ParseVmessOutbound(outObj, remarks);
+                                                if (profile != null) { list.Add(profile); Report(profile); }
+                                                else Skip("vmess", "outbound не разобрался: нет id или адреса");
+                                            }
+                                            else if (string.Equals(proto, "trojan", StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                var profile = ParseTrojanOutbound(outObj, remarks);
+                                                if (profile != null) { list.Add(profile); Report(profile); }
+                                                else Skip("trojan", "outbound не разобрался: нет пароля или адреса");
+                                            }
                                             else if (!string.IsNullOrEmpty(proto) &&
                                                      !string.Equals(proto, "freedom", StringComparison.OrdinalIgnoreCase) &&
                                                      !string.Equals(proto, "direct", StringComparison.OrdinalIgnoreCase) &&
@@ -1626,74 +1843,7 @@ namespace VlessApp
                     }
                 }
 
-                var ss = GetJsonObject(outObj, "streamSettings");
-                if (ss != null)
-                {
-                    profile.Type = GetJsonString(ss, "network", "tcp");
-                    profile.Security = GetJsonString(ss, "security", "none");
-
-                    var grpc = GetJsonObject(ss, "grpcSettings");
-                    if (grpc != null)
-                    {
-                        profile.Path = GetJsonString(grpc, "serviceName");
-                        profile.Host = GetJsonString(grpc, "authority");
-                        // multiMode — булево поле; в Mode кладём его как режим, туннель
-                        // читает его оттуда же, где режим xhttp.
-                        if (grpc.ContainsKey("multiMode") &&
-                            grpc.GetNamedValue("multiMode").ValueType == JsonValueType.Boolean &&
-                            grpc.GetNamedBoolean("multiMode"))
-                            profile.Mode = "multi";
-                    }
-
-                    var ws = GetJsonObject(ss, "wsSettings");
-                    if (ws != null)
-                    {
-                        profile.Path = GetJsonString(ws, "path");
-                        var headers = GetJsonObject(ws, "headers");
-                        if (headers != null)
-                        {
-                            profile.Host = GetJsonString(headers, "Host");
-                        }
-                    }
-
-                    var xhttp = GetJsonObject(ss, "xhttpSettings");
-                    if (xhttp == null) xhttp = GetJsonObject(ss, "splithttpSettings");
-                    if (xhttp != null)
-                    {
-                        profile.Path = GetJsonString(xhttp, "path");
-                        profile.Host = GetJsonString(xhttp, "host");
-                        profile.Mode = GetJsonString(xhttp, "mode");
-                    }
-
-                    var reality = GetJsonObject(ss, "realitySettings");
-                    if (reality != null)
-                    {
-                        // Имя и short id пишут по-разному: в клиентском конфиге
-                        // это serverName/shortId, но встречаются и серверные формы
-                        // во множественном числе. Берём первое непустое, иначе
-                        // REALITY уходит в рукопожатие с пустым SNI и молчит.
-                        profile.Sni = FirstNonEmptyJson(reality, "serverName", "serverNames", "sni", "server_name");
-                        // Ключ REALITY приходит в base64url без паддинга — так же,
-                        // как в ссылке. В разборе ссылок нормализация была, а здесь
-                        // ключ брался как есть и подключение с ним не поднялось бы.
-                        profile.PublicKey = NormalizeBase64(
-                            FirstNonEmptyJson(reality, "publicKey", "public_key", "pbk"));
-                        profile.ShortId = FirstNonEmptyJson(reality, "shortId", "shortIds", "short_id", "sid");
-                    }
-
-                    var tls = GetJsonObject(ss, "tlsSettings");
-                    if (tls != null)
-                    {
-                        // Только если там правда есть имя. Раньше эта строка шла
-                        // после realitySettings и затирала уже разобранный SNI
-                        // пустой строкой, когда tlsSettings в конфиге есть, а
-                        // serverName в нём нет — ровно случай Amnezia. Клиент
-                        // уходил в рукопожатие REALITY с пустым SNI, и сервер
-                        // на такой ClientHello не отвечал вовсе.
-                        string tlsSni = GetJsonString(tls, "serverName");
-                        if (!string.IsNullOrEmpty(tlsSni)) profile.Sni = tlsSni;
-                    }
-                }
+                ApplyStreamSettings(outObj, profile);
 
                 if (string.IsNullOrEmpty(profile.Uuid) || string.IsNullOrEmpty(profile.Address))
                     return null;
@@ -1704,6 +1854,139 @@ namespace VlessApp
             {
                 Debug.WriteLine($"[PARSE OUTBOUND ERROR] {ex.Message}");
                 return null;
+            }
+        }
+
+        // {"protocol":"vmess","settings":{"vnext":[{"address","port","users":[{"id","alterId","security"}]}]}}
+        private static VlessProfile ParseVmessOutbound(JsonObject outObj, string remarks)
+        {
+            try
+            {
+                var profile = new VlessProfile { Name = remarks, Protocol = "vmess", Security = "none", Method = "auto" };
+                int alterId = 0;
+                var vnext = GetJsonArray(GetJsonObject(outObj, "settings"), "vnext");
+                if (vnext != null && vnext.Count > 0 && vnext[0].ValueType == JsonValueType.Object)
+                {
+                    var serverObj = vnext[0].GetObject();
+                    profile.Address = GetJsonString(serverObj, "address");
+                    profile.Port = GetJsonInt(serverObj, "port", 443);
+                    var users = GetJsonArray(serverObj, "users");
+                    if (users != null && users.Count > 0 && users[0].ValueType == JsonValueType.Object)
+                    {
+                        var user = users[0].GetObject();
+                        profile.Uuid = GetJsonString(user, "id").Replace("-", "");
+                        string sec = GetJsonString(user, "security");
+                        if (!string.IsNullOrEmpty(sec)) profile.Method = sec;
+                        alterId = GetJsonInt(user, "alterId", 0);
+                    }
+                }
+                ApplyStreamSettings(outObj, profile);
+                FinishVmess(profile, alterId, null);
+                return string.IsNullOrEmpty(profile.Uuid) || string.IsNullOrEmpty(profile.Address) ? null : profile;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[PARSE VMESS OUTBOUND ERROR] {ex.Message}");
+                return null;
+            }
+        }
+
+        // {"protocol":"trojan","settings":{"servers":[{"address","port","password"}]}}
+        private static VlessProfile ParseTrojanOutbound(JsonObject outObj, string remarks)
+        {
+            try
+            {
+                var profile = new VlessProfile { Name = remarks, Protocol = "trojan", Uuid = "", Security = "tls" };
+                var servers = GetJsonArray(GetJsonObject(outObj, "settings"), "servers");
+                if (servers != null && servers.Count > 0 && servers[0].ValueType == JsonValueType.Object)
+                {
+                    var srv = servers[0].GetObject();
+                    profile.Address = GetJsonString(srv, "address");
+                    profile.Port = GetJsonInt(srv, "port", 443);
+                    profile.Password = GetJsonString(srv, "password");
+                }
+                ApplyStreamSettings(outObj, profile);
+                if (string.IsNullOrEmpty(profile.Sni) && !IsIpLiteral(profile.Address)) profile.Sni = profile.Address;
+                return string.IsNullOrEmpty(profile.Password) || string.IsNullOrEmpty(profile.Address) ? null : profile;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[PARSE TROJAN OUTBOUND ERROR] {ex.Message}");
+                return null;
+            }
+        }
+
+        // streamSettings xray — транспорт, TLS/REALITY и их параметры. Одинаковы у
+        // vless, vmess и trojan; security без streamSettings остаётся как задано в профиле.
+        private static void ApplyStreamSettings(JsonObject outObj, VlessProfile profile)
+        {
+            var ss = GetJsonObject(outObj, "streamSettings");
+            if (ss != null)
+            {
+                profile.Type = GetJsonString(ss, "network", "tcp");
+                profile.Security = GetJsonString(ss, "security", "none");
+
+                var grpc = GetJsonObject(ss, "grpcSettings");
+                if (grpc != null)
+                {
+                    profile.Path = GetJsonString(grpc, "serviceName");
+                    profile.Host = GetJsonString(grpc, "authority");
+                    // multiMode — булево поле; в Mode кладём его как режим, туннель
+                    // читает его оттуда же, где режим xhttp.
+                    if (grpc.ContainsKey("multiMode") &&
+                        grpc.GetNamedValue("multiMode").ValueType == JsonValueType.Boolean &&
+                        grpc.GetNamedBoolean("multiMode"))
+                        profile.Mode = "multi";
+                }
+
+                var ws = GetJsonObject(ss, "wsSettings");
+                if (ws != null)
+                {
+                    profile.Path = GetJsonString(ws, "path");
+                    var headers = GetJsonObject(ws, "headers");
+                    if (headers != null)
+                    {
+                        profile.Host = GetJsonString(headers, "Host");
+                    }
+                }
+
+                var xhttp = GetJsonObject(ss, "xhttpSettings");
+                if (xhttp == null) xhttp = GetJsonObject(ss, "splithttpSettings");
+                if (xhttp != null)
+                {
+                    profile.Path = GetJsonString(xhttp, "path");
+                    profile.Host = GetJsonString(xhttp, "host");
+                    profile.Mode = GetJsonString(xhttp, "mode");
+                }
+
+                var reality = GetJsonObject(ss, "realitySettings");
+                if (reality != null)
+                {
+                    // Имя и short id пишут по-разному: в клиентском конфиге
+                    // это serverName/shortId, но встречаются и серверные формы
+                    // во множественном числе. Берём первое непустое, иначе
+                    // REALITY уходит в рукопожатие с пустым SNI и молчит.
+                    profile.Sni = FirstNonEmptyJson(reality, "serverName", "serverNames", "sni", "server_name");
+                    // Ключ REALITY приходит в base64url без паддинга — так же,
+                    // как в ссылке. В разборе ссылок нормализация была, а здесь
+                    // ключ брался как есть и подключение с ним не поднялось бы.
+                    profile.PublicKey = NormalizeBase64(
+                        FirstNonEmptyJson(reality, "publicKey", "public_key", "pbk"));
+                    profile.ShortId = FirstNonEmptyJson(reality, "shortId", "shortIds", "short_id", "sid");
+                }
+
+                var tls = GetJsonObject(ss, "tlsSettings");
+                if (tls != null)
+                {
+                    // Только если там правда есть имя. Раньше эта строка шла
+                    // после realitySettings и затирала уже разобранный SNI
+                    // пустой строкой, когда tlsSettings в конфиге есть, а
+                    // serverName в нём нет — ровно случай Amnezia. Клиент
+                    // уходил в рукопожатие REALITY с пустым SNI, и сервер
+                    // на такой ClientHello не отвечал вовсе.
+                    string tlsSni = GetJsonString(tls, "serverName");
+                    if (!string.IsNullOrEmpty(tlsSni)) profile.Sni = tlsSni;
+                }
             }
         }
 

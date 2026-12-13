@@ -1461,6 +1461,11 @@ namespace VlessVpnTask
         private bool _visionFirstSent;
         private byte[] _uuidBytes;
 
+        // Trojan/VMess: протокольный кодек поверх тех же транспортов (см. ProtoCodecs).
+        // У VLESS его нет — там заголовок строится здесь же, как раньше.
+        private IProtoCodec _codec;
+        private bool _codecFirstLogged;
+
         // Имя из IDirectConn: движок одинаково тянет payload и из VLESS, и из Shadowsocks.
         public Task<byte[]> ReadPayloadAsync() { return ReadVlessPayloadAsync(); }
 
@@ -1576,6 +1581,8 @@ namespace VlessVpnTask
 
         private byte[] BuildDirectVlessHeader()
         {
+            // У Trojan/VMess свой заголовок — его добавит кодек при первой записи.
+            if (_codec != null) return new byte[0];
             using (var ms = new MemoryStream())
             {
                 ms.WriteByte(0x00);
@@ -1628,6 +1635,18 @@ namespace VlessVpnTask
         {
             try
             {
+                if (_cfg.HasProtoCodec && _directMode)
+                {
+                    ProtoBackendWinRt.Install();
+                    var target = new ProtoTarget
+                    {
+                        AddrType = _directAddrType, Addr = _directAddr, Domain = _directDomain, Port = _directPort
+                    };
+                    _codec = _cfg.IsTrojan
+                        ? (IProtoCodec)new TrojanCodec(_cfg.Password, target)
+                        : new VmessCodec(_cfg.Uuid, target);
+                }
+
                 if (_cfg.IsWs && _directMode)
                     return await StartWsAsync();
                 // xhttp split-режимы (stream-up / packet-up) держат собственные
@@ -1889,6 +1908,9 @@ namespace VlessVpnTask
 
                     _vlessHeaderBuffer = ms.ToArray();
                 }
+                // Trojan/VMess: заголовок своего протокола приклеит кодек; пустой (не null)
+                // буфер нужен веткам записи, которые берут у него длину.
+                if (_codec != null) _vlessHeaderBuffer = new byte[0];
 
                 if (_cfg.IsXhttp)
                 {
@@ -2023,6 +2045,16 @@ namespace VlessVpnTask
             // как Arg_NullReferenceException / ObjectDisposed_Generic в логе и выглядело
             // ошибкой протокола, хотя соединения просто уже не было.
             if (_closed) return;
+
+            // Trojan/VMess: полезная нагрузка → байты протокола (в первый раз с заголовком),
+            // дальше — любой транспорт как есть. Пустой результат (VMess без данных после
+            // заголовка) не пишем: пустой чанк завершил бы направление.
+            if (_codec != null)
+            {
+                data = _codec.EncodeUp(data);
+                if (data.Length == 0) return;
+                if (_requestSentUtc == DateTime.MinValue) _requestSentUtc = DateTime.UtcNow;
+            }
 
             if (_muxEnabled)
             {
@@ -2535,6 +2567,20 @@ namespace VlessVpnTask
 
             if (raw == null)
             {
+                // Trojan/VMess: сервер закрыл соединение, не ответив ни байтом. Так xray
+                // отвечает и на неверный пароль/UUID (у VMess — и на часы, ушедшие > 2 мин),
+                // и на недоступный сайт — различить их можно только по тому, все ли
+                // соединения так заканчиваются.
+                if (_codec != null && !_codecFirstLogged && _requestSentUtc != DateTime.MinValue)
+                {
+                    _codecFirstLogged = true;
+                    FileLog.Important($"[{_codec.Name}] Сервер закрыл соединение к {_directDomain ?? "IP"}, ничего не ответив. " +
+                        "Если так заканчиваются ВСЕ соединения — " +
+                        (_codec is VmessCodec
+                            ? $"неверный UUID или часы телефона расходятся с сервером больше чем на 2 мин (сейчас UTC {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss}). "
+                            : "неверный пароль Trojan. ") +
+                        "Если отдельные — сервер не достучался до этого адреса.");
+                }
                 // Ключевой замер: закрытие через ~один RTT ПОСЛЕ рукопожатия означает,
                 // что сервер отверг нас ещё на Client Finished и наш запрос до него даже
                 // не доехал. Закрытие через ~RTT после запроса — что дело в самом запросе.
@@ -2551,6 +2597,31 @@ namespace VlessVpnTask
                         $"{sinceReq}, RTT TCP ~{_tcpRttMs} мс.");
                 }
                 return null;
+            }
+
+            // Trojan/VMess: ответ разбирает кодек (у Trojan заголовка ответа нет, у VMess —
+            // свой AEAD-заголовок и чанки). Ошибка протокола закрывает соединение.
+            if (_codec != null)
+            {
+                byte[] plain;
+                try { plain = _codec.DecodeDown(raw); }
+                catch (ProtoException ex)
+                {
+                    FileLog.Important($"[{_codec.Name} ERROR] {ex.Message}");
+                    return null;
+                }
+                if (plain == null) return null;
+                if (plain.Length > 0 && !_codecFirstLogged)
+                {
+                    _codecFirstLogged = true;
+                    int dn = Math.Min(plain.Length, 16);
+                    var hx = new StringBuilder();
+                    for (int i = 0; i < dn; i++) hx.Append(plain[i].ToString("X2")).Append(' ');
+                    FileLog.Important($"[{_codec.Name} RESP] Первые данные от сервера: {plain.Length}б, начало: {hx}");
+                }
+                if (plain.Length > 0 && FileLog.Verbose)
+                    FileLog.W($"[{_codec.Name}->NAT DIRECT] {plain.Length}b");
+                return plain;
             }
 
             byte[] output;

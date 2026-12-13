@@ -67,7 +67,11 @@ namespace VlessVpnTask
             };
         }
 
-        // Shadowsocks / Outline
+        // Протокол поверх транспорта: "" — VLESS (как у всех профилей до появления поля),
+        // "trojan", "vmess". Транспорт при этом остаётся в Type (tcp/ws/grpc/xhttp).
+        public string Protocol { get; set; } = "";
+
+        // Shadowsocks / Outline; Password — ещё и пароль Trojan
         public string Method { get; set; } = "";     // шифр AEAD
         public string Password { get; set; } = "";
         public string SsPrefix { get; set; } = "";   // маскировка начала потока (Outline)
@@ -121,11 +125,20 @@ namespace VlessVpnTask
             string.Equals(Type, "shadowsocks", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(Type, "ss", StringComparison.OrdinalIgnoreCase);
 
+        public bool IsTrojan => string.Equals(Protocol, "trojan", StringComparison.OrdinalIgnoreCase);
+        public bool IsVmess => string.Equals(Protocol, "vmess", StringComparison.OrdinalIgnoreCase);
+
+        // Trojan/VMess: свой протокольный кодек поверх общих транспортов VlessConnection
+        // (см. ProtoCodecs), только direct-режим — mux.cool и Vision у них нет.
+        public bool HasProtoCodec => IsTrojan || IsVmess;
+
         // xtls-rprx-vision активен только для своего flow и только на raw TCP
-        // (не ws/xhttp/grpc), как и в xray-core.
+        // (не ws/xhttp/grpc), как и в xray-core. Vision — часть VLESS.
         public bool IsVision =>
             string.Equals((Flow ?? "").Trim(), "xtls-rprx-vision", StringComparison.OrdinalIgnoreCase)
-            && !IsWs && !IsXhttp && !IsGrpc;
+            && !IsWs && !IsXhttp && !IsGrpc && !HasProtoCodec;
+
+        public string ProtocolLabel => IsTrojan ? "Trojan" : IsVmess ? "VMess" : IsShadowsocks ? "Shadowsocks" : "VLESS";
 
         public string EffectiveXhttpMode
         {
@@ -619,6 +632,7 @@ namespace VlessVpnTask
                     Method = (localSettings.Values["v_SsMethod"] as string) ?? "",
                     Password = (localSettings.Values["v_SsPassword"] as string) ?? "",
                     SsPrefix = (localSettings.Values["v_SsPrefix"] as string) ?? "",
+                    Protocol = (localSettings.Values["v_Protocol"] as string) ?? "",
                     ChainExitHost = (localSettings.Values["v_ChainExitHost"] as string) ?? "",
                     ChainExitPort = localSettings.Values["v_ChainExitPort"] is int
                         ? (int)localSettings.Values["v_ChainExitPort"] : 0,
@@ -724,9 +738,12 @@ namespace VlessVpnTask
                 // поэтому vision-профили тоже работают в per-flow DIRECT-режиме.
                 // Shadowsocks мультиплексора не имеет вовсе — только per-flow соединения.
                 // gRPC — как xhttp stream-one: каждый поток — свой стрим общего H2-туннеля.
-                bool direct = _config.IsXhttp || _config.IsWs || _config.IsVision || _config.IsShadowsocks || _config.IsGrpc;
+                // Trojan/VMess — свой протокол на каждое соединение (mux.cool у них нет).
+                bool direct = _config.IsXhttp || _config.IsWs || _config.IsVision || _config.IsShadowsocks || _config.IsGrpc
+                              || _config.HasProtoCodec;
 
-                FileLog.Important($"[VPN PLUGIN] Выбран режим: {(direct ? "DIRECT (shadowsocks/xhttp/grpc/ws/vision без mux)" : "MUX")}");
+                FileLog.Important($"[VPN PLUGIN] Протокол: {_config.ProtocolLabel}. Выбран режим: " +
+                                  $"{(direct ? "DIRECT (shadowsocks/trojan/vmess/xhttp/grpc/ws/vision без mux)" : "MUX")}");
 
                 _natEngine = new NatEngine();
                 _natEngine.Channel = _channel;
@@ -1510,6 +1527,8 @@ namespace VlessVpnTask
 
                 string proto = _config == null ? "" :
                                _config.IsShadowsocks ? "shadowsocks" :
+                               _config.IsTrojan ? "trojan" :
+                               _config.IsVmess ? "vmess" :
                                (_config.Type ?? "").ToLowerInvariant() == "amneziawg" ? "amneziawg" :
                                (_config.Type ?? "").ToLowerInvariant() == "wireguard" ? "wireguard" :
                                "vless";
