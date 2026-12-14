@@ -28,6 +28,7 @@
     <Compile Include="..\..\VlessVpnTask\Hysteria2.cs" Link="Shared\Hysteria2.cs" />
     <Compile Include="..\..\VlessVpnTask\AwgCrypto.cs" Link="Shared\AwgCrypto.cs" />
     <Compile Include="..\..\VlessVpnTask\PqCrypto.cs" Link="Shared\PqCrypto.cs" />
+    <Compile Include="..\..\VlessVpnTask\VlessEncryption.cs" Link="Shared\VlessEncryption.cs" />
   </ItemGroup>
 
 </Project>
