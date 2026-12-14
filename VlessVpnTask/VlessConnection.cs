@@ -688,7 +688,7 @@ namespace VlessVpnTask
         // процесс (как FileLog.Verbose): приложение пишет v_PreferChaCha, туннель читает.
         // Смена применяется при следующем подключении (новый процесс туннеля).
         private static bool? _preferChaCha;
-        private static bool PreferChaChaInReality()
+        internal static bool PreferChaChaInReality()
         {
             if (_preferChaCha.HasValue) return _preferChaCha.Value;
             bool v = false;
@@ -1288,6 +1288,13 @@ namespace VlessVpnTask
         private IProtoCodec _codec;
         private bool _codecFirstLogged;
 
+        // Шифрование VLESS (encryption=mlkem768x25519plus…): слой между VLESS и транспортом.
+        // Заголовок VLESS транспорту не отдаётся — он уходит первой записью под шифрованием.
+        private VlessEncConn _venc;
+        private byte[] _vencHeader;
+        private readonly System.Threading.SemaphoreSlim _vencWriteLock = new System.Threading.SemaphoreSlim(1, 1);
+        private const int VencHandshakeTimeoutMs = 20000;   // 1-RTT + ожидание чужого билета (до 8 с)
+
         // Имя из IDirectConn: движок одинаково тянет payload и из VLESS, и из Shadowsocks.
         public Task<byte[]> ReadPayloadAsync() { return ReadVlessPayloadAsync(); }
 
@@ -1404,7 +1411,13 @@ namespace VlessVpnTask
         private byte[] BuildDirectVlessHeader()
         {
             // У Trojan/VMess свой заголовок — его добавит кодек при первой записи.
-            if (_codec != null) return new byte[0];
+            // При шифровании VLESS заголовок уходит под записи шифрования, а не транспорту.
+            if (_codec != null || _venc != null) return new byte[0];
+            return BuildPlainDirectVlessHeader();
+        }
+
+        private byte[] BuildPlainDirectVlessHeader()
+        {
             using (var ms = new MemoryStream())
             {
                 ms.WriteByte(0x00);
@@ -1454,6 +1467,72 @@ namespace VlessVpnTask
         }
 
         public async Task<bool> StartAsync()
+        {
+            if (_cfg.HasVlessEncryption && _directMode)
+            {
+                if (_cfg.IsVision)
+                {
+                    FileLog.Important("[VLESS ENC ERROR] flow xtls-rprx-vision вместе с шифрованием VLESS пока не поддерживается.");
+                    NetDiag.Report("VLESS", "Vision поверх шифрования VLESS (mlkem768) пока не поддерживается");
+                    return false;
+                }
+                try
+                {
+                    ProtoBackendWinRt.Install();
+                    var client = VlessEncClient.Get(_cfg.Address + ":" + _cfg.Port, _cfg.Encryption);
+                    _venc = new VlessEncConn(client, !RealityTls13Stream.PreferChaChaInReality());
+                }
+                catch (VlessEncException ex)
+                {
+                    FileLog.Important("[VLESS ENC ERROR] " + ex.Message);
+                    NetDiag.Report("VLESS", ex.Message);
+                    return false;
+                }
+                _vencHeader = BuildPlainDirectVlessHeader();
+            }
+
+            if (!await StartTransportAsync()) return false;
+            if (_venc == null) return true;
+            return await RunVlessEncHandshakeAsync();
+        }
+
+        // Рукопожатие шифрования VLESS поверх уже поднятого транспорта (любого: WS, gRPC,
+        // xhttp, H2, TCP/TLS/REALITY). 0-RTT ничего не читает и не пишет — его байты уйдут
+        // вместе с первой записью; 1-RTT ждёт ответа сервера здесь, до насоса чтения.
+        private async Task<bool> RunVlessEncHandshakeAsync()
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            Task hs = _venc.HandshakeAsync(WriteTransportAsync, ReadUnderlyingRecordAsync);
+            if (await Task.WhenAny(hs, Task.Delay(VencHandshakeTimeoutMs)) != hs)
+            {
+                FileLog.Important($"[VLESS ENC ERROR] Сервер не ответил на рукопожатие шифрования VLESS за {VencHandshakeTimeoutMs / 1000} с.");
+                var _ = hs.ContinueWith(t => { var e = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                Close();
+                return false;
+            }
+            try { await hs; }
+            catch (VlessEncException ex)
+            {
+                FileLog.Important("[VLESS ENC ERROR] " + ex.Message);
+                NetDiag.Report("VLESS", ex.Message);
+                Close();
+                return false;
+            }
+            catch (Exception ex)
+            {
+                FileLog.Important($"[VLESS ENC ERROR] {ex.GetType().Name}: {ex.Message}");
+                Close();
+                return false;
+            }
+            if (!_venc.UsedZeroRtt)
+                FileLog.Important($"[VLESS ENC] Рукопожатие 1-RTT (ML-KEM-768 + X25519, {_venc.CipherName}) за {sw.ElapsedMilliseconds} мс, " +
+                                  (_venc.TicketSeconds > 0 ? $"билет 0-RTT на {_venc.TicketSeconds} с." : "сервер не выдаёт билетов 0-RTT."));
+            else if (FileLog.Verbose)
+                FileLog.W($"[VLESS ENC] 0-RTT по билету{(_venc.WaitedForTicket ? " (дождались чужого 1-RTT)" : "")}, {_venc.CipherName}.");
+            return true;
+        }
+
+        private async Task<bool> StartTransportAsync()
         {
             try
             {
@@ -1732,7 +1811,7 @@ namespace VlessVpnTask
                 }
                 // Trojan/VMess: заголовок своего протокола приклеит кодек; пустой (не null)
                 // буфер нужен веткам записи, которые берут у него длину.
-                if (_codec != null) _vlessHeaderBuffer = new byte[0];
+                if (_codec != null || _venc != null) _vlessHeaderBuffer = new byte[0];
 
                 if (_cfg.IsXhttp)
                 {
@@ -1877,6 +1956,35 @@ namespace VlessVpnTask
                 if (data.Length == 0) return;
                 if (_requestSentUtc == DateTime.MinValue) _requestSentUtc = DateTime.UtcNow;
             }
+
+            // Шифрование VLESS: заголовок VLESS (один раз) + данные → записи; порядок записей
+            // обязан совпасть с порядком nonce, поэтому шифрование и отправка — под одним замком.
+            if (_venc != null)
+            {
+                await _vencWriteLock.WaitAsync();
+                try
+                {
+                    byte[] plain = data ?? new byte[0];
+                    if (_vencHeader != null)
+                    {
+                        plain = VlessEncCrypto.Concat(_vencHeader, plain);
+                        _vencHeader = null;
+                        _requestSentUtc = DateTime.UtcNow;
+                    }
+                    byte[] wire = _venc.Seal(plain);
+                    if (wire.Length > 0) await WriteTransportAsync(wire);
+                }
+                finally { _vencWriteLock.Release(); }
+                return;
+            }
+
+            await WriteTransportAsync(data);
+        }
+
+        // Отправка байтов в транспорт как есть (WS-сообщение, H2/gRPC-стрим, xhttp, TLS-запись).
+        private async System.Threading.Tasks.Task WriteTransportAsync(byte[] data)
+        {
+            if (_closed) return;
 
             if (_muxEnabled)
             {
@@ -2381,7 +2489,25 @@ namespace VlessVpnTask
 
         public async Task<byte[]> ReadVlessPayloadAsync()
         {
-            byte[] raw = await ReadUnderlyingRecordAsync();
+            byte[] raw;
+            if (_venc != null)
+            {
+                // Снимаем записи шифрования. Пустой открытый текст (неполная запись, padding
+                // сервера) — читаем транспорт дальше; уже накопленное разбираем без ожидания.
+                while (true)
+                {
+                    byte[] fresh = _venc.CanDecodeBuffered ? new byte[0] : await ReadUnderlyingRecordAsync();
+                    if (fresh == null) { raw = null; break; }
+                    try { raw = _venc.Open(fresh); }
+                    catch (VlessEncException ex)
+                    {
+                        FileLog.Important("[VLESS ENC ERROR] " + ex.Message);
+                        return null;
+                    }
+                    if (raw.Length > 0) break;
+                }
+            }
+            else raw = await ReadUnderlyingRecordAsync();
             // Пустой буфер — это НЕ конец потока: транспорты возвращают его, когда данных
             // ещё нет (неполный заголовок, пустая TLS-запись). Концом потока считается
             // только null. Раньше пустой буфер убивал живое соединение.

@@ -29,6 +29,9 @@ namespace VlessApp
         [DataMember] public string Protocol { get; set; } = "";
         // Hysteria 2: пароль обфускации Salamander (obfs-password); пусто — без обфускации.
         [DataMember] public string ObfsPassword { get; set; } = "";
+        // VLESS: параметр encryption ссылки. Пусто — "none"; "mlkem768x25519plus.…" —
+        // шифрование VLESS (xray 25.8+), без поддержки которого такие серверы рвут каждый запрос.
+        [DataMember] public string Encryption { get; set; } = "";
         [DataMember] public string Security { get; set; } = "reality";
         [DataMember] public string Flow { get; set; }
         [DataMember] public string Sni { get; set; }
@@ -162,6 +165,12 @@ namespace VlessApp
         [IgnoreDataMember]
         public bool IsHysteria2 => string.Equals(Protocol, "hysteria2", StringComparison.OrdinalIgnoreCase);
 
+        [IgnoreDataMember]
+        public bool IsPlainVless => !IsTrojan && !IsVmess && !IsHysteria2 && !IsShadowsocks && !IsAmneziaWg;
+
+        [IgnoreDataMember]
+        public bool HasVlessEncryption => IsPlainVless && VlessVpnTask.VlessEncryptionInfo.IsSupported(Encryption);
+
         private string _pingText = "";
         public string PingText
         {
@@ -236,7 +245,7 @@ namespace VlessApp
                     ? $"SHADOWSOCKS / {Up(Method)}"
                 : IsHysteria2
                     ? "HYSTERIA2 / QUIC" + (string.IsNullOrEmpty(ObfsPassword) ? "" : " / SALAMANDER")
-                    : $"{(IsTrojan ? "TROJAN" : IsVmess ? "VMESS" : "VLESS")} / {Up(Type)} / {Up(Security)}";
+                    : $"{(IsTrojan ? "TROJAN" : IsVmess ? "VMESS" : HasVlessEncryption ? "VLESS+ML-KEM" : "VLESS")} / {Up(Type)} / {Up(Security)}";
 
         [IgnoreDataMember]
         public string DetailsText => $"{Address}:{Port}";
@@ -381,6 +390,21 @@ namespace VlessApp
             return "неизвестный security=«" + sec + "»";
         }
 
+        // Шифрование VLESS (encryption=…): что из него приложение не поднимет.
+        public static string WhyVlessEncryptionWontWork(VlessProfile p)
+        {
+            if (p == null || !p.IsPlainVless || string.IsNullOrEmpty(p.Encryption)) return null;
+            if (!VlessVpnTask.VlessEncryptionInfo.IsSupported(p.Encryption))
+                return "шифрование VLESS «" + p.Encryption.Split('.')[0] + "» не поддерживается (известно только mlkem768x25519plus)";
+            string why = VlessVpnTask.VlessEncryptionInfo.Validate(p.Encryption);
+            if (why != null) return why;
+            string type = (p.Type ?? "tcp").Trim().ToLowerInvariant();
+            bool rawTcp = type != "ws" && type != "websocket" && type != "xhttp" && type != "splithttp" && type != "grpc" && type != "gun";
+            if (rawTcp && string.Equals((p.Flow ?? "").Trim(), "xtls-rprx-vision", StringComparison.OrdinalIgnoreCase))
+                return "Vision (xtls-rprx-vision) вместе с шифрованием VLESS пока не поддерживается";
+            return null;
+        }
+
         // Однострочная сводка профиля для лога. Без UUID/пароля: файл уходит наружу.
         public static string Describe(VlessProfile p)
         {
@@ -400,6 +424,8 @@ namespace VlessApp
                   .Append(" type=").Append(p.Type ?? "tcp")
                   .Append(" security=").Append(string.IsNullOrEmpty(p.Security) ? "?" : p.Security);
                 if (!string.IsNullOrEmpty(p.Flow)) sb.Append(" flow=").Append(p.Flow);
+                if (!string.IsNullOrEmpty(p.Encryption))
+                    sb.Append(" encryption=").Append(VlessVpnTask.VlessEncryptionInfo.Describe(p.Encryption));
                 if (!string.IsNullOrEmpty(p.Sni)) sb.Append(" sni=").Append(p.Sni);
                 if (!string.IsNullOrEmpty(p.Host)) sb.Append(" host=").Append(p.Host);
                 if (!string.IsNullOrEmpty(p.Path)) sb.Append(" path=").Append(p.Path);
@@ -469,6 +495,13 @@ namespace VlessApp
                 AppLog.W("    ВНИМАНИЕ: " + badSecurity);
             }
 
+            string badEnc = WhyVlessEncryptionWontWork(p);
+            if (badEnc != null)
+            {
+                LastImport.Warnings.Add((p.Name ?? "?") + ": " + badEnc);
+                AppLog.W("    ВНИМАНИЕ: " + badEnc + " — профиль импортирован, но не подключится");
+            }
+
             if (p.IsShadowsocks && !IsSupportedSsMethod(p.Method))
             {
                 LastImport.Warnings.Add((p.Name ?? "?") + ": шифр " + (p.Method ?? "?") + " не реализован");
@@ -512,6 +545,8 @@ namespace VlessApp
                     {
                         string key = kv[0].ToLowerInvariant();
                         string val = Uri.UnescapeDataString(kv[1]);
+                        // Только у vless://: у VMess тот же ключ — шифр тела (уходит в Method).
+                        if (key == "encryption") { profile.Encryption = NoneToEmpty(val); continue; }
                         if (!ApplyCommonLinkParam(profile, key, val)) ignoredKeys.Add(key);
                     }
                 }
@@ -528,6 +563,12 @@ namespace VlessApp
                 AppLog.W("  vless://-ссылка не разобралась: " + ex.Message);
                 return null;
             }
+        }
+
+        private static string NoneToEmpty(string enc)
+        {
+            enc = (enc ?? "").Trim();
+            return string.Equals(enc, "none", StringComparison.OrdinalIgnoreCase) ? "" : enc;
         }
 
         // Параметры query, общие у ссылок vless://, trojan:// и URL-формы vmess:// (в xray
@@ -1952,7 +1993,17 @@ namespace VlessApp
                             var user = users[0].GetObject();
                             profile.Uuid = GetJsonString(user, "id").Replace("-", "");
                             profile.Flow = GetJsonString(user, "flow");
+                            profile.Encryption = NoneToEmpty(GetJsonString(user, "encryption"));
                         }
+                    }
+                    else if (settings.ContainsKey("address"))
+                    {
+                        // Свежий xray убрал vnext: address/port/id/flow/encryption лежат прямо в settings.
+                        profile.Address = GetJsonString(settings, "address");
+                        profile.Port = (int)GetJsonNumber(settings, "port", 443);
+                        profile.Uuid = GetJsonString(settings, "id").Replace("-", "");
+                        profile.Flow = GetJsonString(settings, "flow");
+                        profile.Encryption = NoneToEmpty(GetJsonString(settings, "encryption"));
                     }
                 }
 

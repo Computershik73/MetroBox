@@ -1462,6 +1462,7 @@ namespace VlessApp
                 && SameText(a.Method, b.Method, true) && SameText(a.Type, b.Type, true)
                 && SameText(a.Protocol ?? "", b.Protocol ?? "", true)
                 && SameText(a.ObfsPassword ?? "", b.ObfsPassword ?? "", false)
+                && SameText(a.Encryption ?? "", b.Encryption ?? "", false)
                 && SameText(a.Security, b.Security, true) && SameText(a.Path, b.Path, false)
                 && SameText(a.Flow, b.Flow, true) && SameText(a.PublicKey, b.PublicKey, false)
                 && SameText(a.ShortId, b.ShortId, false) && SameText(a.Mode, b.Mode, true)
@@ -2509,7 +2510,8 @@ namespace VlessApp
 
             add("type", p.Type);
             add("security", p.Security);
-            if (!p.IsTrojan) add("encryption", "none");  // в ссылках VLESS поле обязательное
+            // В ссылках VLESS поле обязательное; шифрование VLESS (mlkem768…) отдаём как есть.
+            if (!p.IsTrojan) add("encryption", string.IsNullOrEmpty(p.Encryption) ? "none" : p.Encryption);
             add("sni", p.Sni);
             // PublicKey хранится в обычном base64 (парсер его туда переводит), а в ссылке
             // он должен быть base64url без паддинга — иначе «+» в query другие клиенты
@@ -2611,7 +2613,8 @@ namespace VlessApp
                     JsonField("path", p.Path)
                 }) + "\n}";
             }
-            return $"{{\n  \"server\": \"{p.Address}\",\n  \"port\": {p.Port},\n  \"uuid\": \"{p.Uuid}\",\n  \"type\": \"{p.Type}\",\n  \"security\": \"{p.Security}\",\n  \"sni\": \"{p.Sni}\",\n  \"public_key\": \"{p.PublicKey}\",\n  \"short_id\": \"{p.ShortId}\"\n}}";
+            return $"{{\n  \"server\": \"{p.Address}\",\n  \"port\": {p.Port},\n  \"uuid\": \"{p.Uuid}\",\n  \"type\": \"{p.Type}\",\n  \"security\": \"{p.Security}\",\n  \"sni\": \"{p.Sni}\",\n  \"public_key\": \"{p.PublicKey}\",\n  \"short_id\": \"{p.ShortId}\""
+                 + (string.IsNullOrEmpty(p.Encryption) ? "" : ",\n  " + JsonField("encryption", p.Encryption)) + "\n}";
         }
 
         private async void InfoLink_Tapped(object sender, TappedRoutedEventArgs e)

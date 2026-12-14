@@ -117,6 +117,7 @@ namespace VlessApp
             s["v_ObfsPassword"] = p.IsHysteria2 ? (p.ObfsPassword ?? "") : "";
             // Протокол поверх транспорта: "" — VLESS, "trojan", "vmess" (см. VlessConfig.Protocol).
             s["v_Protocol"] = p.Protocol ?? "";
+            s["v_VlessEncryption"] = p.HasVlessEncryption ? p.Encryption : "";
             s["v_SsPrefix"] = p.IsShadowsocks ? (p.SsPrefix ?? "") : "";
             // Адрес TUN-интерфейса, по которому интерфейс понимает, что туннель поднят.
             s["v_TunIp"] = p.IsAmneziaWg ? (AwgAddressOf(p.AwgConfig) ?? "") : "11.16.1.1";

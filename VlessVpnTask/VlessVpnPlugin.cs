@@ -72,6 +72,10 @@ namespace VlessVpnTask
         public string Protocol { get; set; } = "";
         public string ObfsPassword { get; set; } = "";   // Hysteria 2: пароль обфускации Salamander
 
+        // Шифрование VLESS (xray 25.8+): параметр encryption ссылки. "" или "none" — без него,
+        // "mlkem768x25519plus.…" — рукопожатие ML-KEM-768 + X25519 и записи под AEAD (VlessEncryption.cs).
+        public string Encryption { get; set; } = "";
+
         // Shadowsocks / Outline; Password — ещё и пароль Trojan
         public string Method { get; set; } = "";     // шифр AEAD
         public string Password { get; set; } = "";
@@ -134,6 +138,11 @@ namespace VlessVpnTask
         // (см. ProtoCodecs), только direct-режим — mux.cool и Vision у них нет.
         public bool HasProtoCodec => IsTrojan || IsVmess;
 
+        // Только у VLESS: у Trojan/VMess/Hysteria2/Shadowsocks параметра encryption в этом смысле нет.
+        public bool HasVlessEncryption =>
+            !HasProtoCodec && !IsHysteria2 && !IsShadowsocks
+            && (Encryption ?? "").StartsWith(VlessEncClient.Prefix, StringComparison.Ordinal);
+
         // xtls-rprx-vision активен только для своего flow и только на raw TCP
         // (не ws/xhttp/grpc), как и в xray-core. Vision — часть VLESS.
         public bool IsVision =>
@@ -141,7 +150,7 @@ namespace VlessVpnTask
             && !IsWs && !IsXhttp && !IsGrpc && !HasProtoCodec;
 
         public string ProtocolLabel => IsTrojan ? "Trojan" : IsVmess ? "VMess" : IsHysteria2 ? "Hysteria2"
-                                     : IsShadowsocks ? "Shadowsocks" : "VLESS";
+                                     : IsShadowsocks ? "Shadowsocks" : HasVlessEncryption ? "VLESS+ML-KEM" : "VLESS";
 
         public string EffectiveXhttpMode
         {
@@ -638,6 +647,7 @@ namespace VlessVpnTask
                     SsPrefix = (localSettings.Values["v_SsPrefix"] as string) ?? "",
                     Protocol = (localSettings.Values["v_Protocol"] as string) ?? "",
                     ObfsPassword = (localSettings.Values["v_ObfsPassword"] as string) ?? "",
+                    Encryption = (localSettings.Values["v_VlessEncryption"] as string) ?? "",
                     ChainExitHost = (localSettings.Values["v_ChainExitHost"] as string) ?? "",
                     ChainExitPort = localSettings.Values["v_ChainExitPort"] is int
                         ? (int)localSettings.Values["v_ChainExitPort"] : 0,
@@ -744,8 +754,9 @@ namespace VlessVpnTask
                 // Shadowsocks мультиплексора не имеет вовсе — только per-flow соединения.
                 // gRPC — как xhttp stream-one: каждый поток — свой стрим общего H2-туннеля.
                 // Trojan/VMess — свой протокол на каждое соединение (mux.cool у них нет).
+                // Шифрование VLESS — своё рукопожатие на соединение (билет 0-RTT общий).
                 bool direct = _config.IsXhttp || _config.IsWs || _config.IsVision || _config.IsShadowsocks || _config.IsGrpc
-                              || _config.HasProtoCodec || _config.IsHysteria2;
+                              || _config.HasProtoCodec || _config.IsHysteria2 || _config.HasVlessEncryption;
 
                 FileLog.Important($"[VPN PLUGIN] Протокол: {_config.ProtocolLabel}. Выбран режим: " +
                                   $"{(direct ? "DIRECT (shadowsocks/trojan/vmess/xhttp/grpc/ws/vision без mux)" : "MUX")}");

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -20,6 +20,27 @@ namespace VlessVpnTask
     internal sealed class VlessEncException : Exception
     {
         public VlessEncException(string message) : base(message) { }
+    }
+
+    // Для приложения: проект VlessApp видит только публичные типы компонента WinRT.
+    public static class VlessEncryptionInfo
+    {
+        // Поддерживаемое шифрование VLESS (не "none" и не пусто).
+        public static bool IsSupported(string encryption)
+        {
+            return !string.IsNullOrEmpty(encryption) && encryption.StartsWith(VlessEncClient.Prefix, StringComparison.Ordinal);
+        }
+
+        // null — строку можно использовать; иначе причина по-русски.
+        public static string Validate(string encryption) { return VlessEncClient.Validate(encryption); }
+
+        // «xorpub.0rtt» — для журнала, без ключа.
+        public static string Describe(string encryption)
+        {
+            if (!IsSupported(encryption)) return encryption ?? "";
+            string[] s = encryption.Split('.');
+            return s.Length >= 3 ? "mlkem768x25519plus." + s[1] + "." + s[2] : encryption;
+        }
     }
 
     internal static class VlessEncCrypto
@@ -559,7 +580,20 @@ namespace VlessVpnTask
 
         // ----- чтение (CommonConn.Read): кормим кусками транспорта, получаем открытый текст -----
 
-        public bool HasBufferedInput { get { return Avail > 0; } }
+        // Хватает ли уже накопленного, чтобы продвинуться без чтения транспорта.
+        public bool CanDecodeBuffered
+        {
+            get
+            {
+                switch (_state)
+                {
+                    case ReadState.ServerRandom: return Avail >= 16;
+                    case ReadState.PeerPadding: return Avail >= _peerPaddingLen;
+                    case ReadState.Header: return Avail >= 5;
+                    default: return Avail >= _recLen;
+                }
+            }
+        }
 
         public byte[] Open(byte[] wire)
         {
