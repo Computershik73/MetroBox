@@ -14,6 +14,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Hy2SelfTest" />
+    <InternalsVisibleTo Include="VlessEncSelfTest" />
   </ItemGroup>
 
   <ItemGroup>
@@ -25,6 +26,8 @@
     <Compile Include="..\..\VlessVpnTask\QuicConnection.cs" Link="Shared\QuicConnection.cs" />
     <Compile Include="..\..\VlessVpnTask\Http3.cs" Link="Shared\Http3.cs" />
     <Compile Include="..\..\VlessVpnTask\Hysteria2.cs" Link="Shared\Hysteria2.cs" />
+    <Compile Include="..\..\VlessVpnTask\AwgCrypto.cs" Link="Shared\AwgCrypto.cs" />
+    <Compile Include="..\..\VlessVpnTask\PqCrypto.cs" Link="Shared\PqCrypto.cs" />
   </ItemGroup>
 
 </Project>

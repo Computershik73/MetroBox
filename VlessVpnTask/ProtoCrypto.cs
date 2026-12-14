@@ -108,11 +108,10 @@ namespace VlessVpnTask
         private static uint Rotr(uint x, int n) { return (x >> n) | (x << (32 - n)); }
     }
 
-    // SHAKE128 (Keccak-f[1600], rate 168 байт, суффикс 0x1F). VMess берёт из него маски
-    // длин чанков и размер случайной добавки: поглощает IV тела и выдаёт по 2 байта.
-    internal sealed class Shake128
+    // Губка Keccak-f[1600]. SHAKE128 (rate 168, суффикс 0x1F) берёт VMess для масок длин
+    // чанков; ML-KEM-768 (шифрование VLESS) — SHA3-256/512 (суффикс 0x06) и SHAKE128/256.
+    internal class KeccakSponge
     {
-        private const int Rate = 168;
         private static readonly ulong[] Rc =
         {
             0x0000000000000001UL, 0x0000000000008082UL, 0x800000000000808AUL, 0x8000000080008000UL,
@@ -125,17 +124,23 @@ namespace VlessVpnTask
         private static readonly int[] Rotc = { 1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44 };
         private static readonly int[] Piln = { 10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1 };
 
+        private readonly int _rate;
+        private readonly byte _suffix;
         private readonly ulong[] _s = new ulong[25];
         private int _pos;           // позиция в текущем блоке (поглощение или выдача)
         private bool _squeezing;
 
-        public void Absorb(byte[] data)
+        public KeccakSponge(int rate, byte suffix) { _rate = rate; _suffix = suffix; }
+
+        public void Absorb(byte[] data) { Absorb(data, 0, data.Length); }
+
+        public void Absorb(byte[] data, int off, int len)
         {
-            if (_squeezing) throw new InvalidOperationException("SHAKE128: поглощение после выдачи");
-            for (int i = 0; i < data.Length; i++)
+            if (_squeezing) throw new InvalidOperationException("Keccak: поглощение после выдачи");
+            for (int i = 0; i < len; i++)
             {
-                XorByte(_pos, data[i]);
-                if (++_pos == Rate) { Permute(); _pos = 0; }
+                _s[_pos >> 3] ^= (ulong)data[off + i] << (8 * (_pos & 7));
+                if (++_pos == _rate) { Permute(_s); _pos = 0; }
             }
         }
 
@@ -143,51 +148,84 @@ namespace VlessVpnTask
         {
             if (!_squeezing)
             {
-                XorByte(_pos, 0x1F);
-                XorByte(Rate - 1, 0x80);
-                Permute();
+                _s[_pos >> 3] ^= (ulong)_suffix << (8 * (_pos & 7));
+                _s[(_rate - 1) >> 3] ^= 0x80UL << (8 * ((_rate - 1) & 7));
+                Permute(_s);
                 _squeezing = true;
                 _pos = 0;
             }
             for (int i = 0; i < len; i++)
             {
-                if (_pos == Rate) { Permute(); _pos = 0; }
+                if (_pos == _rate) { Permute(_s); _pos = 0; }
                 dst[off + i] = (byte)(_s[_pos >> 3] >> (8 * (_pos & 7)));
                 _pos++;
             }
         }
 
-        private void XorByte(int idx, byte v) { _s[idx >> 3] ^= (ulong)v << (8 * (idx & 7)); }
-
-        private void Permute()
+        public byte[] Squeeze(int len)
         {
-            var bc = new ulong[5];
+            var b = new byte[len];
+            Squeeze(b, 0, len);
+            return b;
+        }
+
+        public static byte[] Sha3_256(params byte[][] parts) { return Run(136, 0x06, 32, parts); }
+        public static byte[] Sha3_512(params byte[][] parts) { return Run(72, 0x06, 64, parts); }
+        public static byte[] Shake256(int outLen, params byte[][] parts) { return Run(136, 0x1F, outLen, parts); }
+
+        private static byte[] Run(int rate, byte suffix, int outLen, byte[][] parts)
+        {
+            var k = new KeccakSponge(rate, suffix);
+            foreach (var p in parts) k.Absorb(p);
+            return k.Squeeze(outLen);
+        }
+
+        // Keccak-f[1600]: theta, rho+pi, chi, iota. Без выделений памяти — на одно
+        // рукопожатие ML-KEM перестановок сотни.
+        internal static void Permute(ulong[] s)
+        {
             for (int round = 0; round < 24; round++)
             {
-                for (int i = 0; i < 5; i++) bc[i] = _s[i] ^ _s[i + 5] ^ _s[i + 10] ^ _s[i + 15] ^ _s[i + 20];
-                for (int i = 0; i < 5; i++)
+                ulong c0 = s[0] ^ s[5] ^ s[10] ^ s[15] ^ s[20];
+                ulong c1 = s[1] ^ s[6] ^ s[11] ^ s[16] ^ s[21];
+                ulong c2 = s[2] ^ s[7] ^ s[12] ^ s[17] ^ s[22];
+                ulong c3 = s[3] ^ s[8] ^ s[13] ^ s[18] ^ s[23];
+                ulong c4 = s[4] ^ s[9] ^ s[14] ^ s[19] ^ s[24];
+                ulong d0 = c4 ^ Rotl(c1, 1), d1 = c0 ^ Rotl(c2, 1), d2 = c1 ^ Rotl(c3, 1),
+                      d3 = c2 ^ Rotl(c4, 1), d4 = c3 ^ Rotl(c0, 1);
+                for (int j = 0; j < 25; j += 5)
                 {
-                    ulong t = bc[(i + 4) % 5] ^ Rotl(bc[(i + 1) % 5], 1);
-                    for (int j = 0; j < 25; j += 5) _s[j + i] ^= t;
+                    s[j] ^= d0; s[j + 1] ^= d1; s[j + 2] ^= d2; s[j + 3] ^= d3; s[j + 4] ^= d4;
                 }
-                ulong cur = _s[1];
+                ulong cur = s[1];
                 for (int i = 0; i < 24; i++)
                 {
                     int j = Piln[i];
-                    ulong tmp = _s[j];
-                    _s[j] = Rotl(cur, Rotc[i]);
+                    ulong tmp = s[j];
+                    s[j] = Rotl(cur, Rotc[i]);
                     cur = tmp;
                 }
                 for (int j = 0; j < 25; j += 5)
                 {
-                    for (int i = 0; i < 5; i++) bc[i] = _s[j + i];
-                    for (int i = 0; i < 5; i++) _s[j + i] ^= (~bc[(i + 1) % 5]) & bc[(i + 2) % 5];
+                    ulong b0 = s[j], b1 = s[j + 1], b2 = s[j + 2], b3 = s[j + 3], b4 = s[j + 4];
+                    s[j] = b0 ^ (~b1 & b2);
+                    s[j + 1] = b1 ^ (~b2 & b3);
+                    s[j + 2] = b2 ^ (~b3 & b4);
+                    s[j + 3] = b3 ^ (~b4 & b0);
+                    s[j + 4] = b4 ^ (~b0 & b1);
                 }
-                _s[0] ^= Rc[round];
+                s[0] ^= Rc[round];
             }
         }
 
         private static ulong Rotl(ulong x, int n) { return (x << n) | (x >> (64 - n)); }
+    }
+
+    // SHAKE128 (rate 168 байт, суффикс 0x1F). VMess берёт из него маски длин чанков и
+    // размер случайной добавки: поглощает IV тела и выдаёт по 2 байта.
+    internal sealed class Shake128 : KeccakSponge
+    {
+        public Shake128() : base(168, 0x1F) { }
     }
 
     // ShakeSizeParser из xray: SHAKE128(IV тела), выдача по 2 байта big-endian.

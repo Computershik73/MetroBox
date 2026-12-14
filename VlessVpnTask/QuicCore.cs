@@ -134,30 +134,40 @@ namespace VlessVpnTask
         }
     }
 
-    // ---------------- AES-128, только шифрование блока (защита заголовка QUIC) ----------------
-    internal sealed class Aes128Block
+    // ---------------- AES-128/256, только шифрование блока ----------------
+    // AES-128 — защита заголовка QUIC; AES-256 — CTR-маска шифрования VLESS.
+    internal sealed class AesBlock
     {
         private static readonly byte[] Sbox = BuildSbox();
-        private readonly byte[] _rk = new byte[176];
+        private readonly byte[] _rk;
+        private readonly int _rounds;
 
-        public Aes128Block(byte[] key)
+        public AesBlock(byte[] key)
         {
-            if (key.Length != 16) throw new ArgumentException("AES-128: ключ 16 байт");
-            Buffer.BlockCopy(key, 0, _rk, 0, 16);
+            if (key.Length != 16 && key.Length != 32) throw new ArgumentException("AES: ключ 16 или 32 байта");
+            int kl = key.Length, nk = kl / 4;
+            _rounds = nk + 6;
+            _rk = new byte[16 * (_rounds + 1)];
+            Buffer.BlockCopy(key, 0, _rk, 0, kl);
             byte rcon = 1;
-            for (int i = 16; i < 176; i += 4)
+            for (int i = kl; i < _rk.Length; i += 4)
             {
                 byte t0 = _rk[i - 4], t1 = _rk[i - 3], t2 = _rk[i - 2], t3 = _rk[i - 1];
-                if (i % 16 == 0)
+                int w = i / 4;
+                if (w % nk == 0)
                 {
                     byte tmp = t0;
                     t0 = (byte)(Sbox[t1] ^ rcon); t1 = Sbox[t2]; t2 = Sbox[t3]; t3 = Sbox[tmp];
                     rcon = Xtime(rcon);
                 }
-                _rk[i] = (byte)(_rk[i - 16] ^ t0);
-                _rk[i + 1] = (byte)(_rk[i - 15] ^ t1);
-                _rk[i + 2] = (byte)(_rk[i - 14] ^ t2);
-                _rk[i + 3] = (byte)(_rk[i - 13] ^ t3);
+                else if (nk > 6 && w % nk == 4)
+                {
+                    t0 = Sbox[t0]; t1 = Sbox[t1]; t2 = Sbox[t2]; t3 = Sbox[t3];
+                }
+                _rk[i] = (byte)(_rk[i - kl] ^ t0);
+                _rk[i + 1] = (byte)(_rk[i - kl + 1] ^ t1);
+                _rk[i + 2] = (byte)(_rk[i - kl + 2] ^ t2);
+                _rk[i + 3] = (byte)(_rk[i - kl + 3] ^ t3);
             }
         }
 
@@ -166,13 +176,13 @@ namespace VlessVpnTask
             var s = new byte[16];
             for (int i = 0; i < 16; i++) s[i] = (byte)(input[off + i] ^ _rk[i]);
             var t = new byte[16];
-            for (int round = 1; round <= 10; round++)
+            for (int round = 1; round <= _rounds; round++)
             {
                 // SubBytes + ShiftRows (состояние по столбцам: s[c*4 + r])
                 for (int c = 0; c < 4; c++)
                     for (int r = 0; r < 4; r++)
                         t[c * 4 + r] = Sbox[s[((c + r) % 4) * 4 + r]];
-                if (round < 10)
+                if (round < _rounds)
                 {
                     for (int c = 0; c < 4; c++)
                     {
@@ -309,17 +319,17 @@ namespace VlessVpnTask
         public readonly byte[] Secret;
         private readonly IAeadCipher _aead;
         private readonly byte[] _iv;
-        private readonly Aes128Block _hp;
+        private readonly AesBlock _hp;
 
         public QuicKeys(byte[] secret) : this(secret, null) { }
 
         // hpFrom — для обновления ключей (key update): ключ защиты заголовка не меняется.
-        private QuicKeys(byte[] secret, Aes128Block hpFrom)
+        private QuicKeys(byte[] secret, AesBlock hpFrom)
         {
             Secret = secret;
             _aead = ProtoBackend.AesGcm(Hkdf.ExpandLabel(secret, "quic key", null, 16));
             _iv = Hkdf.ExpandLabel(secret, "quic iv", null, 12);
-            _hp = hpFrom ?? new Aes128Block(Hkdf.ExpandLabel(secret, "quic hp", null, 16));
+            _hp = hpFrom ?? new AesBlock(Hkdf.ExpandLabel(secret, "quic hp", null, 16));
         }
 
         public QuicKeys NextGeneration()

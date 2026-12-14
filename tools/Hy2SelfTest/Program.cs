@@ -46,13 +46,13 @@ namespace Hy2SelfTest
         private static void TestVectors()
         {
             // AES-128 (FIPS-197 прил. C.1) и сверка с .NET на случайных блоках.
-            var aes = new Aes128Block(H("000102030405060708090a0b0c0d0e0f"));
+            var aes = new AesBlock(H("000102030405060708090a0b0c0d0e0f"));
             Check("AES-128 FIPS-197", Hex(aes.Encrypt(H("00112233445566778899aabbccddeeff"), 0)) == "69c4e0d86a7b0430d8cdb78070b4c55a");
             var rnd = new Random(5); bool aesOk = true;
             for (int i = 0; i < 200 && aesOk; i++)
             {
                 var k = new byte[16]; var b = new byte[16]; rnd.NextBytes(k); rnd.NextBytes(b);
-                using (var a = Aes.Create()) { a.Key = k; aesOk = Hex(new Aes128Block(k).Encrypt(b, 0)) == Hex(a.EncryptEcb(b, PaddingMode.None)); }
+                using (var a = Aes.Create()) { a.Key = k; aesOk = Hex(new AesBlock(k).Encrypt(b, 0)) == Hex(a.EncryptEcb(b, PaddingMode.None)); }
             }
             Check("AES-128 = .NET AES (200 случайных)", aesOk);
 

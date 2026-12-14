@@ -133,6 +133,7 @@
     <Compile Include="Http3.cs" />
     <Compile Include="Hy2Direct.cs" />
     <Compile Include="Hysteria2.cs" />
+    <Compile Include="PqCrypto.cs" />
     <Compile Include="H2Mux.cs" />
     <Compile Include="LiveTile.cs" />
     <Compile Include="Http2Conn.cs" />

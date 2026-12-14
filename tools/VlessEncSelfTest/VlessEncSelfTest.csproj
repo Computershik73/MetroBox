@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Самотест шифрования VLESS (mlkem768x25519plus) на ПК: векторы NIST ACVP для ML-KEM-768,
+       официальные векторы BLAKE3, AES-256, и разговор нашего клиента с портом серверной
+       части xray (proxy/vless/encryption/server.go). Запуск: dotnet run -project tools/VlessEncSelfTest
+       Живая проверка на настоящем сервере — с аргументом live (см. Program.cs). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <NoWarn>CA2252;CA1416;SYSLIB5006</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ProtoShared\ProtoShared.csproj" />
+    <None Include="vectors\*.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>
