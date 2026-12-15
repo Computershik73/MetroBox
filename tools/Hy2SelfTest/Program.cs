@@ -22,15 +22,22 @@ using MsQuicStream = System.Net.Quic.QuicStream;
 
 namespace Hy2SelfTest
 {
-    internal static class Program
+    internal static partial class Program
     {
         private static int _pass, _fail;
         private const string Password = "секрет-hy2";      // не ASCII: проверяем путь UTF-8
         private const string AsciiPassword = "ascii-pass";
 
-        private static async Task<int> Main()
+        private static async Task<int> Main(string[] args)
         {
             InstallBackend();
+            if (args.Length >= 2 && args[0] == "live")
+            {
+                await LiveTest(args[1]);
+                Console.WriteLine();
+                Console.WriteLine("ИТОГ: прошло " + _pass + ", упало " + _fail + ".");
+                return _fail == 0 ? 0 : 1;
+            }
             Console.WriteLine("== Векторы ==");
             TestVectors();
             Console.WriteLine("== Совместимость с MsQuic ==");
@@ -324,15 +331,16 @@ namespace Hy2SelfTest
     // UDP через System.Net.Sockets с искусственными потерями в обе стороны.
     internal sealed class UdpClientTransport : IUdpTransport
     {
-        private readonly UdpClient _u = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        private readonly UdpClient _u;
         private readonly IPEndPoint _remote;
         private readonly double _loss;
         private readonly Random _r = new Random(11);
         private Action<byte[]> _cb;
         private volatile bool _closed;
 
-        public UdpClientTransport(IPEndPoint remote, double loss)
+        public UdpClientTransport(IPEndPoint remote, double loss, IPAddress bind = null)
         {
+            _u = new UdpClient(new IPEndPoint(bind ?? IPAddress.Loopback, 0));
             _remote = remote; _loss = loss;
             _u.Client.ReceiveBufferSize = 4 << 20;
             _ = Task.Run(ReceiveLoop);
