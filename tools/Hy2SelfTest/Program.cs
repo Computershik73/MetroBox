@@ -106,6 +106,43 @@ namespace Hy2SelfTest
             Check("QPACK: статическая таблица 99 записей", Qpack.StaticCount == 99);
             Check("Huffman RFC 7541 '302'", Qpack.HuffmanDecode(H("6402"), 0, 2) == "302");
             Check("Huffman 'true'", Qpack.HuffmanDecode(H("4d9697"), 0, 3) == "true");
+            // RFC 7541, прил. C.4 и C.6: строки с кодами длиннее 6 бит (w, x, y, k, M, G, …).
+            var rfc = new[]
+            {
+                ("www.example.com", "f1e3c2e5f23a6ba0ab90f4ff"), ("no-cache", "a8eb10649cbf"),
+                ("custom-key", "25a849e95ba97d7f"), ("custom-value", "25a849e95bb8e8b4bf"),
+                ("private", "aec3771a4b"), ("gzip", "9bd9ab"),
+                ("Mon, 21 Oct 2013 20:13:21 GMT", "d07abe941054d444a8200595040b8166e082a62d1bff"),
+                ("https://www.example.com", "9d29ad171863c78f0b97c8e9ae82ae43d3"),
+                ("foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1",
+                 "94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007")
+            };
+            int rfcOk = 0;
+            foreach (var (text, hex) in rfc) { var e = H(hex); if (Qpack.HuffmanDecode(e, 0, e.Length) == text) rfcOk++; else Console.WriteLine("    не сошлось: " + text); }
+            Check($"Huffman RFC 7541 C.4/C.6: {rfcOk}/{rfc.Length} строк", rfcOk == rfc.Length);
+            var hr = new Random(3); bool huffOk = true;
+            for (int i = 0; i < 2000 && huffOk; i++)
+            {
+                var raw = new byte[hr.Next(0, 60)]; hr.NextBytes(raw);
+                var enc = HuffmanEncode(raw);
+                string hgot = Qpack.HuffmanDecode(enc, 0, enc.Length);
+                huffOk = hgot != null && Hex(Encoding.UTF8.GetBytes(hgot)) == Hex(Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(raw)));
+            }
+            Check("Huffman: 2000 случайных строк из всех 256 байтов — туда и обратно", huffOk);
+            Check("Huffman: хвост из нулей / длиннее 7 бит / EOS отвергнуты",
+                  Qpack.HuffmanDecode(H("1f00"), 0, 2) == null && Qpack.HuffmanDecode(H("1fff"), 0, 2) == null
+                  && Qpack.HuffmanDecode(H("fffffffc"), 0, 4) == null);
+            {
+                // Ответ, как его шлёт quic-go: имя заголовка сжато Хаффманом целиком.
+                var o = new List<byte> { 0x00, 0x00 };
+                var nm = HuffmanEncode(Encoding.ASCII.GetBytes("hysteria-cc-rx"));
+                Qpack.WriteInt(o, 0x28, 3, (ulong)nm.Length); o.AddRange(nm);
+                var vl = HuffmanEncode(Encoding.ASCII.GetBytes("auto"));
+                Qpack.WriteInt(o, 0x80, 7, (ulong)vl.Length); o.AddRange(vl);
+                var d = Qpack.Decode(o.ToArray());
+                Check("QPACK: имя заголовка в Huffman (hysteria-cc-rx: auto, как у quic-go)",
+                      d.Count == 1 && d[0].Key == "hysteria-cc-rx" && d[0].Value == "auto");
+            }
             var hs = new List<KeyValuePair<string, string>> { KV(":method", "POST"), KV(":path", "/auth"), KV(":authority", "hysteria"),
                 KV(":status", "233"), KV("hysteria-auth", "п@роль"), KV("x-long", new string('z', 300)) };
             var back = Qpack.Decode(Qpack.Encode(hs));
@@ -325,6 +362,21 @@ namespace Hy2SelfTest
         private static KeyValuePair<string, string> KV(string k, string v) => new KeyValuePair<string, string>(k, v);
         internal static byte[] A(string s) => Encoding.UTF8.GetBytes(s);
         internal static string Hex(byte[] b) => Convert.ToHexString(b).ToLowerInvariant();
+
+        // Кодировщик Хаффмана по той же таблице RFC 7541 (в клиенте он не нужен — только для тестов).
+        internal static byte[] HuffmanEncode(byte[] s)
+        {
+            var o = new List<byte>();
+            ulong acc = 0; int bits = 0;
+            foreach (byte c in s)
+            {
+                acc = (acc << Qpack.HuffLens[c]) | Qpack.HuffCodes[c];
+                bits += Qpack.HuffLens[c];
+                while (bits >= 8) { o.Add((byte)(acc >> (bits - 8))); bits -= 8; }
+            }
+            if (bits > 0) o.Add((byte)((acc << (8 - bits)) | (0xFFu >> bits)));
+            return o.ToArray();
+        }
         internal static byte[] H(string h) => Convert.FromHexString(h);
     }
 
@@ -448,8 +500,9 @@ namespace Hy2SelfTest
             Qpack.WriteInt(o, 0x50, 4, 24); var st233 = Encoding.ASCII.GetBytes(ok ? "233" : "404"); Qpack.WriteInt(o, 0, 7, (ulong)st233.Length); o.AddRange(st233);
             if (ok)
             {
-                var name = Encoding.ASCII.GetBytes("hysteria-udp");
-                Qpack.WriteInt(o, 0x20, 3, (ulong)name.Length); o.AddRange(name);
+                // Как quic-go: и имя, и значение сжаты Хаффманом («y» — 7-битный код).
+                var name = Program.HuffmanEncode(Encoding.ASCII.GetBytes("hysteria-udp"));
+                Qpack.WriteInt(o, 0x28, 3, (ulong)name.Length); o.AddRange(name);
                 Qpack.WriteInt(o, 0x80, 7, 3); o.AddRange(Convert.FromHexString("4d9697")); // "true" в Huffman
             }
             await st.WriteAsync(VlessVpnTask.Http3.Frame(VlessVpnTask.Http3.FrameHeaders, o.ToArray()), true);

@@ -108,7 +108,11 @@ namespace VlessVpnTask
         // ---- настройки ----
         public const int MinInitialDatagram = 1200;
         private const long OurMaxData = 16L << 20;
-        private const long OurMaxStreamData = 1L << 20;
+        // Окно потока ограничивает скорость одного потока примерно окном/RTT. С 1 МБ при
+        // RTT ~250 мс одна загрузка шла 6–7 Мбит/с при канале 14 (замер на живом сервере
+        // Hysteria 2); с 4 МБ упирается уже в канал. Память сверху всё равно держит окно
+        // соединения (OurMaxData) — сервер не пришлёт больше него, сколько бы ни было потоков.
+        private const long OurMaxStreamData = 4L << 20;
         private const int OurIdleTimeoutMs = 30000;
         private const int KeepAliveMs = 10000;
         private const int AckDelayMs = 25;
