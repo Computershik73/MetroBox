@@ -121,7 +121,7 @@ namespace VlessVpnTask
                 _client = null;
 
                 ProtoBackendWinRt.Install();
-                string host = string.IsNullOrEmpty(VlessVpnPlugin.ServerIp) ? cfg.Address : VlessVpnPlugin.ServerIp;
+                string host = cfg.ConnectHost;
                 string sni = !string.IsNullOrEmpty(cfg.Sni) ? cfg.Sni
                            : VlessConnection.TryParseIpv4Public(cfg.Address, out _) ? "" : cfg.Address;
                 var sw = Stopwatch.StartNew();

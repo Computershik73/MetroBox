@@ -2407,33 +2407,38 @@ namespace VlessApp
             var stopwatch = System.Diagnostics.Stopwatch.StartNew();
             string resultText = "";
 
-            try
+            // Настоящий запрос через туннель: DNS, соединение через сервер VPN и ответ сайта.
+            // Раньше здесь мерилось TCP-рукопожатие с 1.1.1.1:80, а на него MetroBox отвечает
+            // сам, ещё до сервера, — выходили «27 мс» даже при неработающем сервере.
+            var filter = new Windows.Web.Http.Filters.HttpBaseProtocolFilter();
+            filter.CacheControl.ReadBehavior = Windows.Web.Http.Filters.HttpCacheReadBehavior.MostRecent;
+            filter.CacheControl.WriteBehavior = Windows.Web.Http.Filters.HttpCacheWriteBehavior.NoCache;
+            using (var http = new Windows.Web.Http.HttpClient(filter))
+            using (var cts = new System.Threading.CancellationTokenSource(8000))
             {
-                var socket = new Windows.Networking.Sockets.StreamSocket();
-                var connectTask = socket.ConnectAsync(
-                    new Windows.Networking.HostName("1.1.1.1"),
-                    "80",
-                    Windows.Networking.Sockets.SocketProtectionLevel.PlainSocket
-                ).AsTask();
-
-                var timeoutTask = Task.Delay(3000);
-                var completedTask = await Task.WhenAny(connectTask, timeoutTask);
-
-                if (completedTask == connectTask)
+                try
                 {
-                    await connectTask;
+                    var req = new Windows.Web.Http.HttpRequestMessage(Windows.Web.Http.HttpMethod.Get,
+                        new Uri("http://www.gstatic.com/generate_204?t=" + DateTime.UtcNow.Ticks));
+                    req.Headers.Connection.TryParseAdd("close");
+                    stopwatch.Restart();
+                    var resp = await http.SendRequestAsync(req, Windows.Web.Http.HttpCompletionOption.ResponseHeadersRead)
+                                         .AsTask(cts.Token);
                     stopwatch.Stop();
-                    resultText = $"Успешно: {stopwatch.ElapsedMilliseconds} мс";
+                    int code = (int)resp.StatusCode;
+                    resultText = code == 204 || code == 200
+                        ? $"Успешно: {stopwatch.ElapsedMilliseconds} мс"
+                        : $"Ответ {code} за {stopwatch.ElapsedMilliseconds} мс";
+                    resp.Dispose();
                 }
-                else
+                catch (TaskCanceledException)
                 {
                     resultText = "Ошибка: Таймаут";
                 }
-                socket.Dispose();
-            }
-            catch
-            {
-                resultText = "Ошибка соединения";
+                catch
+                {
+                    resultText = "Ошибка соединения";
+                }
             }
 
             CheckConnectionText.Text = resultText;
@@ -3224,14 +3229,21 @@ namespace VlessApp
                 // проверили всё и всё молчит.
                 int checkedCount = 0, skipped = 0;
                 StatusText.Text = "Пингуем...";
+                // Все разом в очередь: PingGate пропускает по PingParallel замеров, и группа
+                // из 40 серверов проверяется за ~10 кругов, а не за 40.
+                var pings = new List<Task>();
                 foreach (var profile in group)
                 {
                     if (profile.IsSeparator) continue;
                     bool measurable = !profile.AmneziaNotIssued && !profile.IsAmneziaWg
                                       && !string.IsNullOrEmpty(profile.Address) && profile.Port > 0;
-                    await PingServerAsync(profile);
+                    pings.Add(PingServerAsync(profile));
                     if (measurable) checkedCount++; else skipped++;
                 }
+                await Task.WhenAll(pings);
+                // Пробы xhttp/gRPC оставляют в процессе приложения общие H2-туннели — закрываем,
+                // если сейчас не идёт другой замер.
+                if (PingGate.CurrentCount == PingParallel) VlessVpnTask.RealDelayProbe.Cleanup();
                 StatusText.Text = skipped > 0
                     ? $"Проверено серверов: {checkedCount}. Пропущено (нет адреса или WireGuard): {skipped}."
                     : "Пинг группы завершен.";
@@ -3415,57 +3427,45 @@ namespace VlessApp
                 profile.CleanPingText = "WireGuard";
                 return;
             }
-            // Hysteria 2 работает по UDP (QUIC): TCP на этот порт обычно никто не слушает,
-            // и проба показала бы «Таймаут» у живого сервера.
-            if (profile.IsHysteria2)
-            {
-                profile.CleanPingText = "QUIC";
-                return;
-            }
             if (string.IsNullOrEmpty(profile.Address) || profile.Port <= 0)
             {
                 profile.CleanPingText = "Нет адреса";
                 return;
             }
 
+            // Настоящий пинг («real delay», как в Happ): полное подключение через профиль —
+            // TLS/REALITY, транспорт, протокол, для Hysteria 2 — QUIC — и запрос generate_204;
+            // число — время до ответа. Прежний замер TCP-рукопожатия с портом сервера не
+            // проверял ни ключи, ни протокол и не годился для QUIC. Проба идёт мимо туннеля,
+            // поэтому работает и при включённом VPN. Тяжёлая криптография (REALITY, ML-KEM)
+            // — в пуле потоков, не в потоке интерфейса.
             profile.CleanPingText = "Проверка...";
-
-            var socket = new Windows.Networking.Sockets.StreamSocket();
-            var timer = System.Diagnostics.Stopwatch.StartNew();
-
+            var settings = VpnManager.SettingsFor(profile);
+            await PingGate.WaitAsync();
             try
             {
-                var connectTask = socket.ConnectAsync(
-                    new Windows.Networking.HostName(profile.Address),
-                    profile.Port.ToString(),
-                    Windows.Networking.Sockets.SocketProtectionLevel.PlainSocket
-                ).AsTask();
-
-                var timeoutTask = System.Threading.Tasks.Task.Delay(3000);
-                var completedTask = await System.Threading.Tasks.Task.WhenAny(connectTask, timeoutTask);
-
-                if (completedTask == connectTask)
-                {
-                    await connectTask;
-                    timer.Stop();
-                    profile.CleanPingText = $"{timer.ElapsedMilliseconds} мс";
-                }
-                else
-                {
-                    timer.Stop();
-                    profile.CleanPingText = "Таймаут (🔴)";
-                }
+                int ms = await Task.Run(() => VlessVpnTask.RealDelayProbe.MeasureAsync(settings, PingTimeoutMs).AsTask());
+                profile.CleanPingText = ms >= 0 ? $"{ms} мс"
+                    : ms == VlessVpnTask.RealDelayProbe.Timeout ? "Таймаут (🔴)"
+                    : ms == VlessVpnTask.RealDelayProbe.Unsupported ? "WireGuard"
+                    : "Ошибка (🔴)";
             }
             catch (Exception)
             {
-                timer.Stop();
                 profile.CleanPingText = "Ошибка (🔴)";
             }
             finally
             {
-                socket.Dispose();
+                PingGate.Release();
             }
         }
+
+        // Сколько серверов проверяем одновременно: каждый замер — свои рукопожатия TLS/REALITY,
+        // и на одноядерной по сути Lumia больше четырёх разом только удлиняют все замеры.
+        private const int PingParallel = 4;
+        private const int PingTimeoutMs = 8000;
+        private static readonly System.Threading.SemaphoreSlim PingGate =
+            new System.Threading.SemaphoreSlim(PingParallel, PingParallel);
 
         // На Lumia с 1 ГБ ОЗУ интерфейс иногда «двоится»: поверх экрана остаются копии прошлых
         // кадров со сдвигом (после прокрутки, свайпа строки, анимации окна). Причина — фон окна

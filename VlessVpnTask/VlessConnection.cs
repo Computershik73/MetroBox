@@ -1702,8 +1702,7 @@ namespace VlessVpnTask
                 if (UseH2Mux && _cfg.IsXhttp && _directMode)
                     return await StartH2MuxAsync();
 
-                string targetHost = string.IsNullOrEmpty(VlessVpnPlugin.ServerIp)
-                    ? _cfg.Address : VlessVpnPlugin.ServerIp;
+                string targetHost = _cfg.ConnectHost;
 
                 bool isReality = _cfg.Security.ToLower() == "reality";
 

@@ -138,6 +138,7 @@
     <Compile Include="TlsFragment.cs" />
     <Compile Include="Bypass.cs" />
     <Compile Include="BypassConn.cs" />
+    <Compile Include="RealDelayProbe.cs" />
     <Compile Include="H2Mux.cs" />
     <Compile Include="LiveTile.cs" />
     <Compile Include="Http2Conn.cs" />

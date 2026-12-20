@@ -107,8 +107,13 @@ namespace VlessVpnTask
 
         // Транспорт поднялся — снимаем прошлую жалобу, чтобы UI не показывал
         // просроченную ошибку поверх рабочего туннеля.
+        // Процесс приложения (настоящий пинг) ничего не публикует: его сбои — не ошибки
+        // туннеля, а его успехи не должны стирать настоящую ошибку туннеля.
+        internal static bool Muted;
+
         internal static void ClearError()
         {
+            if (Muted) return;
             try
             {
                 var v = ApplicationData.Current.LocalSettings.Values;
@@ -120,6 +125,7 @@ namespace VlessVpnTask
 
         private static void Publish(string why)
         {
+            if (Muted) return;
             try
             {
                 var v = ApplicationData.Current.LocalSettings.Values;

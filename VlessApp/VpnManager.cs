@@ -83,6 +83,19 @@ namespace VlessApp
         public void WriteSettings(VlessProfile p)
         {
             var s = Windows.Storage.ApplicationData.Current.LocalSettings.Values;
+            foreach (var kv in SettingsFor(p)) s[kv.Key] = kv.Value;
+            // Подробный журнал БОЛЬШЕ НЕ включаем принудительно: на слабых телефонах (Lumia 650)
+            // построение строки на каждый пакет в потоке данных заметно резало скорость. Значение
+            // задаёт пользователь тумблером в настройках (по умолчанию выкл); важные строки
+            // (FileLog.Important — этапы подключения) пишутся всегда. Ключ здесь не трогаем, чтобы
+            // не перетирать выбор пользователя.
+        }
+
+        // Ключи v_* профиля: туннель читает их из LocalSettings, настоящий пинг
+        // (VlessVpnTask.RealDelayProbe) получает тот же набор для любого профиля списка.
+        public static Dictionary<string, object> SettingsFor(VlessProfile p)
+        {
+            var s = new Dictionary<string, object>();
             // Имя нужно фоновой задаче только для живой плитки — на подключение не влияет.
             s["v_Name"] = p.Name ?? "";
             s["v_Address"] = p.Address ?? "";
@@ -127,11 +140,7 @@ namespace VlessApp
             s["v_SsPrefix"] = p.IsShadowsocks ? (p.SsPrefix ?? "") : "";
             // Адрес TUN-интерфейса, по которому интерфейс понимает, что туннель поднят.
             s["v_TunIp"] = p.IsAmneziaWg ? (AwgAddressOf(p.AwgConfig) ?? "") : "11.16.1.1";
-            // Подробный журнал БОЛЬШЕ НЕ включаем принудительно: на слабых телефонах (Lumia 650)
-            // построение строки на каждый пакет в потоке данных заметно резало скорость. Значение
-            // задаёт пользователь тумблером в настройках (по умолчанию выкл); важные строки
-            // (FileLog.Important — этапы подключения) пишутся всегда. Ключ здесь не трогаем, чтобы
-            // не перетирать выбор пользователя.
+            return s;
         }
 
         // Первый IPv4 из строки Address в [Interface] — им поднимается TUN у AmneziaWG.

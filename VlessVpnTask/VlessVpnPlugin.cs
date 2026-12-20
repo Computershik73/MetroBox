@@ -47,6 +47,61 @@ namespace VlessVpnTask
         // подменяется на его собственное. Цепочка дальше не идёт, поэтому
         // поля ChainExit* в копии остаются пустыми — иначе получилась бы
         // бесконечная вложенность.
+        // Конфиг из ключей v_*: из LocalSettings (туннель) или из словаря, который приложение
+        // собирает для любого профиля (настоящий пинг, RealDelayProbe). У словаря нет
+        // снисходительного индексатора LocalSettings, поэтому только TryGetValue.
+        internal static VlessConfig FromSettings(IDictionary<string, object> v)
+        {
+            string S(string k) { object o; return v.TryGetValue(k, out o) ? o as string : null; }
+            int I(string k, int def) { object o; return v.TryGetValue(k, out o) && o is int i ? i : def; }
+            return new VlessConfig
+            {
+                Address = S("v_Address"),
+                Port = I("v_Port", 443),
+                Uuid = S("v_Uuid"),
+                Type = S("v_Type") ?? "tcp",
+                Security = S("v_Security") ?? "reality",
+                Sni = S("v_Sni"),
+                PublicKey = S("v_PublicKey"),
+                ShortId = S("v_ShortId"),
+                Path = S("v_Path"),
+                Host = S("v_Host"),
+                Flow = S("v_Flow"),
+                Alpn = S("v_Alpn"),
+                XhttpMode = S("v_XhttpMode") ?? "stream-one",
+                Method = S("v_SsMethod") ?? "",
+                Password = S("v_SsPassword") ?? "",
+                SsPrefix = S("v_SsPrefix") ?? "",
+                Protocol = S("v_Protocol") ?? "",
+                ObfsPassword = S("v_ObfsPassword") ?? "",
+                Encryption = S("v_VlessEncryption") ?? "",
+                FragmentPackets = S("v_FragPackets") ?? "",
+                FragmentLength = S("v_FragLength") ?? "",
+                FragmentInterval = S("v_FragInterval") ?? "",
+                BypassDomains = S("v_BypassDomains") ?? "",
+                ChainExitHost = S("v_ChainExitHost") ?? "",
+                ChainExitPort = I("v_ChainExitPort", 0),
+                ChainExitUuid = S("v_ChainExitUuid") ?? "",
+                ChainExitPublicKey = S("v_ChainExitPublicKey") ?? "",
+                ChainExitSni = S("v_ChainExitSni") ?? "",
+                ChainExitShortId = S("v_ChainExitShortId") ?? "",
+                ChainExitFlow = S("v_ChainExitFlow") ?? ""
+            };
+        }
+
+        // Адрес, к которому подключаться. Туннель резолвит сервер один раз на процесс
+        // (VlessVpnPlugin.ServerIp); настоящий пинг проверяет много серверов сразу и кладёт
+        // адрес каждому в свой конфиг (ResolvedIp). Имя для SNI/Host остаётся в Address.
+        public string ResolvedIp { get; set; }
+        public string ConnectHost
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(ResolvedIp)) return ResolvedIp;
+                return string.IsNullOrEmpty(VlessVpnPlugin.ServerIp) ? Address : VlessVpnPlugin.ServerIp;
+            }
+        }
+
         public VlessConfig CloneForChainExit()
         {
             return new VlessConfig
@@ -635,40 +690,7 @@ namespace VlessVpnTask
             {
                 var localSettings = Windows.Storage.ApplicationData.Current.LocalSettings;
                 try { FileLog.Verbose = (localSettings.Values["v_DebugLog"] as bool?) ?? false; } catch { }
-                _config = new VlessConfig
-                {
-                    Address = localSettings.Values["v_Address"] as string,
-                    Port = (localSettings.Values["v_Port"] as int?) ?? 443,
-                    Uuid = localSettings.Values["v_Uuid"] as string,
-                    Type = (localSettings.Values["v_Type"] as string) ?? "tcp",
-                    Security = (localSettings.Values["v_Security"] as string) ?? "reality",
-                    Sni = localSettings.Values["v_Sni"] as string,
-                    PublicKey = localSettings.Values["v_PublicKey"] as string,
-                    ShortId = localSettings.Values["v_ShortId"] as string,
-                    Path = localSettings.Values["v_Path"] as string,
-                    Host = localSettings.Values["v_Host"] as string,
-                    Flow = localSettings.Values["v_Flow"] as string,
-                    Alpn = localSettings.Values["v_Alpn"] as string,
-                    XhttpMode = (localSettings.Values["v_XhttpMode"] as string) ?? "stream-one",
-                    Method = (localSettings.Values["v_SsMethod"] as string) ?? "",
-                    Password = (localSettings.Values["v_SsPassword"] as string) ?? "",
-                    SsPrefix = (localSettings.Values["v_SsPrefix"] as string) ?? "",
-                    Protocol = (localSettings.Values["v_Protocol"] as string) ?? "",
-                    ObfsPassword = (localSettings.Values["v_ObfsPassword"] as string) ?? "",
-                    Encryption = (localSettings.Values["v_VlessEncryption"] as string) ?? "",
-                    FragmentPackets = (localSettings.Values["v_FragPackets"] as string) ?? "",
-                    FragmentLength = (localSettings.Values["v_FragLength"] as string) ?? "",
-                    FragmentInterval = (localSettings.Values["v_FragInterval"] as string) ?? "",
-                    BypassDomains = (localSettings.Values["v_BypassDomains"] as string) ?? "",
-                    ChainExitHost = (localSettings.Values["v_ChainExitHost"] as string) ?? "",
-                    ChainExitPort = localSettings.Values["v_ChainExitPort"] is int
-                        ? (int)localSettings.Values["v_ChainExitPort"] : 0,
-                    ChainExitUuid = (localSettings.Values["v_ChainExitUuid"] as string) ?? "",
-                    ChainExitPublicKey = (localSettings.Values["v_ChainExitPublicKey"] as string) ?? "",
-                    ChainExitSni = (localSettings.Values["v_ChainExitSni"] as string) ?? "",
-                    ChainExitShortId = (localSettings.Values["v_ChainExitShortId"] as string) ?? "",
-                    ChainExitFlow = (localSettings.Values["v_ChainExitFlow"] as string) ?? ""
-                };
+                _config = VlessConfig.FromSettings(localSettings.Values);
                 // === AmneziaWG: полностью отдельный путь ===
                 // WireGuard работает на уровне IP, поэтому пользовательский TCP-стек NatEngine
                 // здесь не нужен: пакет от ОС шифруется и уходит в UDP как есть.

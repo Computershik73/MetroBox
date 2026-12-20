@@ -30,8 +30,7 @@ namespace VlessVpnTask
         {
             try
             {
-                string targetHost = string.IsNullOrEmpty(VlessVpnPlugin.ServerIp)
-                    ? _cfg.Address : VlessVpnPlugin.ServerIp;
+                string targetHost = _cfg.ConnectHost;
 
                 _socket = new StreamSocket();
                 _socket.Control.NoDelay = true;

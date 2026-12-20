@@ -10,6 +10,11 @@ namespace VlessVpnTask
     internal static class FileLog
     {
         public static bool Verbose;
+
+        // Имя журнала без расширения. Процесс приложения (настоящий пинг, RealDelayProbe)
+        // ставит своё ДО первой записи: vpnlog.txt принадлежит туннелю, и Init() из второго
+        // процесса ротировал бы его прямо под работающим VPN.
+        public static string FileBase = "vpnlog";
         public static bool HexDump;
 
         private static BlockingCollection<string> _queue;
@@ -34,9 +39,9 @@ namespace VlessVpnTask
                 try
                 {
                     // System.IO по пути LocalFolder работает в UWP и быстрее WinRT-API.
-                    _path = Path.Combine(ApplicationData.Current.LocalFolder.Path, "vpnlog.txt");
-                    _prevPath = Path.Combine(ApplicationData.Current.LocalFolder.Path, "vpnlog.prev.txt");
-                    _prev2Path = Path.Combine(ApplicationData.Current.LocalFolder.Path, "vpnlog.prev2.txt");
+                    _path = Path.Combine(ApplicationData.Current.LocalFolder.Path, FileBase + ".txt");
+                    _prevPath = Path.Combine(ApplicationData.Current.LocalFolder.Path, FileBase + ".prev.txt");
+                    _prev2Path = Path.Combine(ApplicationData.Current.LocalFolder.Path, FileBase + ".prev2.txt");
                     // Длинный лог новый процесс начинает с нуля: раньше файл открывался только
                     // на дозапись и рос бесконечно через все подключения. Прошлый лог не теряем —
                     // он уезжает в vpnlog.prev.txt, что важно при разборе падения: после сбоя

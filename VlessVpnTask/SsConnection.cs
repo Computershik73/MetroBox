@@ -316,8 +316,7 @@ namespace VlessVpnTask
                 _salt = GenerateSalt();
                 _enc = new SsAeadBox(_spec, SsCrypto.HkdfSha1(_masterKey, _salt, SubkeyInfo, _spec.KeyLen));
 
-                string targetHost = string.IsNullOrEmpty(VlessVpnPlugin.ServerIp)
-                    ? _cfg.Address : VlessVpnPlugin.ServerIp;
+                string targetHost = _cfg.ConnectHost;
 
                 _socket = new StreamSocket();
                 _socket.Control.NoDelay = true;

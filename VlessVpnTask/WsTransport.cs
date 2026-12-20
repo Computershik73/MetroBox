@@ -44,8 +44,7 @@ namespace VlessVpnTask
         {
             try
             {
-                string targetHost = string.IsNullOrEmpty(VlessVpnPlugin.ServerIp)
-                    ? _cfg.Address : VlessVpnPlugin.ServerIp;
+                string targetHost = _cfg.ConnectHost;
                 string sni = !string.IsNullOrEmpty(_cfg.Sni) ? _cfg.Sni : _cfg.Address;
 
                 _socket = new StreamSocket();

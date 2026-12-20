@@ -96,6 +96,7 @@ namespace VlessVpnTask
         private static readonly byte[] Preface = Encoding.ASCII.GetBytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
 
         private readonly VlessConfig _cfg;
+        internal string PoolKey;   // сервер этого туннеля (H2MuxRegistry держит пул на каждый)
         private readonly string _authority;
         private readonly string _path;
         private readonly bool _grpc;   // стримы этого туннеля — gRPC, а не xhttp stream-one
@@ -190,7 +191,7 @@ namespace VlessVpnTask
 
         private async Task<bool> ConnectAndHandshakeAsync()
         {
-            string targetHost = string.IsNullOrEmpty(VlessVpnPlugin.ServerIp) ? _cfg.Address : VlessVpnPlugin.ServerIp;
+            string targetHost = _cfg.ConnectHost;
             string sec = (_cfg.Security ?? "").ToLower();
             bool isReality = sec == "reality";
 
@@ -857,20 +858,34 @@ namespace VlessVpnTask
             return null;
         }
 
+        // Пул по серверу: туннель VPN всегда один и тот же сервер, а настоящий пинг из
+        // приложения проверяет несколько серверов разом — и не должен брать чужой туннель.
+        private static string KeyOf(VlessConfig c)
+        {
+            return c.ConnectHost + ":" + c.Port + "|" + c.Sni + "|" + c.Host + "|" + c.Path + "|" + c.Uuid + "|" +
+                   c.Type + "|" + c.Security + "|" + c.PublicKey + "|" + c.ShortId + "|" + c.Protocol;
+        }
+
         private static H2MuxTransport PickOrCreate(VlessConfig cfg)
         {
+            string key = KeyOf(cfg);
             lock (_lock)
             {
                 _pool.RemoveAll(x => x.Dead);
 
-                H2MuxTransport best = null; int bestLoad = int.MaxValue;
-                foreach (var t in _pool) { int l = t.Load; if (l < bestLoad) { bestLoad = l; best = t; } }
+                H2MuxTransport best = null; int bestLoad = int.MaxValue, mine = 0;
+                foreach (var t in _pool)
+                {
+                    if (t.PoolKey != key) continue;
+                    mine++;
+                    int l = t.Load; if (l < bestLoad) { bestLoad = l; best = t; }
+                }
 
                 if (best != null && best.TryReserve(SoftStreamCap)) return best;
 
-                if (_pool.Count < MaxConnsPerServer)
+                if (mine < MaxConnsPerServer)
                 {
-                    var nt = new H2MuxTransport(cfg);
+                    var nt = new H2MuxTransport(cfg) { PoolKey = key };
                     _pool.Add(nt);
                     nt.TryReserve(SoftStreamCap);
                     return nt;
