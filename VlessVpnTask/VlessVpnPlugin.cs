@@ -602,9 +602,8 @@ namespace VlessVpnTask
                 PhysicalAdapter = PhysicalIp.IPInformation.NetworkAdapter;
             }
 
-            FileLog.W($"[VPN PLUGIN] Физический адрес для сокетов: {PhysicalIp?.RawName}"
-                      + $" (тип интерфейса {PhysicalAdapter?.IanaInterfaceType.ToString() ?? "?"})."
-                      + " На настольной машине важно, чтобы это был выход в интернет, а не виртуальный адаптер.");
+            FileLog.Important($"[VPN PLUGIN] Физический адрес для сокетов: {PhysicalIp?.RawName}"
+                      + $" (тип интерфейса {PhysicalAdapter?.IanaInterfaceType.ToString() ?? "?"}): {LastPickNote}.");
 
             // Следим за сменой сети (Wi-Fi ↔ LTE). Без этого PhysicalIp определялся один раз
             // здесь и больше не обновлялся: после переключения все новые сокеты продолжали
@@ -2096,7 +2095,7 @@ namespace VlessVpnTask
 
             PhysicalIp = fresh;
             PhysicalAdapter = fresh.IPInformation?.NetworkAdapter;
-            FileLog.Important($"[NET] Сменилась сеть: {(oldIp ?? "<нет>")} → {newIp}. Пересоздаю соединения.");
+            FileLog.Important($"[NET] Сменилась сеть: {(oldIp ?? "<нет>")} → {newIp} ({LastPickNote}). Пересоздаю соединения.");
 
             // IP сервера от нашей сети не зависит, поэтому НЕ перерезолвим его без нужды:
             // после подъёма TUN обычный DNS ушёл бы в туннель, который в этот момент как раз
@@ -2161,17 +2160,18 @@ namespace VlessVpnTask
         /// интерфейс: на телефоне при живом Wi-Fi профилем интернета становилась
         /// сотовая сеть, плагин перепривязывал сокеты на её адрес, и после этого
         /// ни одно соединение с сервером уже не открывалось. Смена адреса имеет
-        /// смысл только тогда, когда прежнего у машины больше нет.
+        /// смысл только тогда, когда прежнего у машины больше нет — или когда мы
+        /// сидим на сотовой сети, а рядом есть Wi-Fi/кабель с интернетом (см. ниже).
         /// </param>
         public static HostName GetPhysicalIpHostName(HostName keepIfAlive)
         {
             try
             {
-                // Адаптер, через который система реально ходит в интернет. На телефоне это
-                // Wi-Fi или сотовая сеть и выбор очевиден, а на настольной машине рядом живут
-                // виртуальные адаптеры VirtualBox, VMware и Hyper-V. Раньше брался первый
-                // попавшийся адрес, и сокет, привязанный к 192.168.56.1 (VirtualBox), падал
-                // с ошибкой «сделана попытка выполнить операцию на сокете при отключённой сети».
+                // Адаптер, через который система реально ходит в интернет. На настольной
+                // машине рядом живут виртуальные адаптеры VirtualBox, VMware и Hyper-V. Раньше
+                // брался первый попавшийся адрес, и сокет, привязанный к 192.168.56.1
+                // (VirtualBox), падал с ошибкой «сделана попытка выполнить операцию на сокете
+                // при отключённой сети».
                 Guid wanted = Guid.Empty;
                 try
                 {
@@ -2181,10 +2181,30 @@ namespace VlessVpnTask
                 }
                 catch { }
 
+                // Доступ в интернет по каждому адаптеру — из его профиля подключения.
+                var internet = new HashSet<Guid>();
+                try
+                {
+                    foreach (var cp in NetworkInformation.GetConnectionProfiles())
+                    {
+                        var a = cp?.NetworkAdapter;
+                        if (a == null) continue;
+                        try
+                        {
+                            if (cp.GetNetworkConnectivityLevel() == NetworkConnectivityLevel.InternetAccess)
+                                internet.Add(a.NetworkAdapterId);
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+
                 string keepIp = keepIfAlive?.RawName;
                 HostName keepMatch = null;
                 HostName wantedMatch = null;
                 HostName fallback = null;
+                HostName wiredOrWifiOnline = null;   // Wi-Fi или кабель с доступом в интернет
+                var seen = new List<string>();
                 foreach (var hn in NetworkInformation.GetHostNames())
                 {
                     if (hn.Type != HostNameType.Ipv4 || hn.IPInformation?.NetworkAdapter == null)
@@ -2198,26 +2218,63 @@ namespace VlessVpnTask
                     if (ip == "127.0.0.1" || ip.StartsWith("169.254."))
                         continue;
 
+                    var ad = hn.IPInformation.NetworkAdapter;
+                    bool online = internet.Contains(ad.NetworkAdapterId);
+                    seen.Add(ip + " " + InterfaceKind(ad.IanaInterfaceType) + (online ? "+интернет" : "")
+                             + (ad.NetworkAdapterId == wanted ? "*" : ""));
+
                     if (keepIp != null && string.Equals(ip, keepIp, StringComparison.Ordinal))
                         keepMatch = hn;
 
-                    if (wantedMatch == null && wanted != Guid.Empty &&
-                        hn.IPInformation.NetworkAdapter.NetworkAdapterId == wanted)
+                    if (wantedMatch == null && wanted != Guid.Empty && ad.NetworkAdapterId == wanted)
                         wantedMatch = hn;
+
+                    if (wiredOrWifiOnline == null && online && !IsWwan(ad.IanaInterfaceType))
+                        wiredOrWifiOnline = hn;
 
                     if (fallback == null) fallback = hn;
                 }
 
-                // Адрес, на котором уже идёт работа, важнее любых предпочтений системы.
-                if (keepMatch != null) return keepMatch;
-                if (wantedMatch != null) return wantedMatch;
+                HostName pick;
+                string why;
+                // Сотовая сеть при живом Wi-Fi с интернетом — это не выбор системы, а сбой её
+                // выбора: пока поднят (или только что погашен) наш TUN, профилем интернета на
+                // W10M становится сотовая сеть. Так туннель сел на LTE рядом с домашним Wi-Fi,
+                // и оператор не пустил к серверу ни одного соединения.
+                if (keepMatch != null && !(IsWwan(keepMatch) && wiredOrWifiOnline != null))
+                { pick = keepMatch; why = "прежний адрес жив"; }
+                else if (wantedMatch != null && !(IsWwan(wantedMatch) && wiredOrWifiOnline != null))
+                { pick = wantedMatch; why = "выход в интернет по мнению системы"; }
+                else if (wiredOrWifiOnline != null)
+                { pick = wiredOrWifiOnline; why = "Wi-Fi/кабель с интернетом вместо сотовой сети"; }
+                else
+                { pick = fallback; why = "профиль интернета не определился — первый подходящий адрес"; }
 
-                // Профиль интернета не определился (бывает в момент смены сети) — ведём себя
-                // как раньше и берём первый подходящий адрес.
-                return fallback;
+                LastPickNote = why + "; кандидаты: " + (seen.Count > 0 ? string.Join(", ", seen) : "нет")
+                               + " (* — выход по мнению системы)";
+                return pick;
             }
             catch { }
             return null;
+        }
+
+        // Почему GetPhysicalIpHostName выбрал этот адрес — для журнала при подключении и смене сети.
+        internal static string LastPickNote { get; private set; } = "";
+
+        // IANA ifType: 243 — WWAN (GSM/LTE), 244 — WWAN (CDMA).
+        private static bool IsWwan(uint ifType) { return ifType == 243 || ifType == 244; }
+        private static bool IsWwan(HostName hn) { return hn?.IPInformation?.NetworkAdapter != null && IsWwan(hn.IPInformation.NetworkAdapter.IanaInterfaceType); }
+
+        private static string InterfaceKind(uint ifType)
+        {
+            switch (ifType)
+            {
+                case 71: return "Wi-Fi";
+                case 6: return "Ethernet";
+                case 243:
+                case 244: return "сотовая";
+                default: return "тип " + ifType;
+            }
         }
     }
 }
