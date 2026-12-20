@@ -291,6 +291,34 @@ namespace VlessVpnTask
         private bool _chacha;      // 0x1303 → ChaCha20-Poly1305 вместо AES-GCM
 
         private byte[] _clientPrivate, _clientPublic, _clientRandom, _realityAuthKey;
+
+        // Гибрид X25519MLKEM768 (0x11EC) в ClientHello REALITY. Свежий сервер REALITY
+        // отвергает ClientHello без него («reject outdated/strange Client Hello that doesn't
+        // have X25519MLKEM768 before optional X25519») и уводит на сайт-прикрытие —
+        // неотличимо от неверного ключа. Группу для обмена сервер берёт ту же, что выбрал
+        // сайт-прикрытие: X25519 или гибрид; на гибрид общий секрет = ML-KEM ‖ X25519.
+        private MlKem768DecapsulationKey _hybridKey;
+        private bool _hybridSelected;
+        private static MlKem768DecapsulationKey _hybridKeyCache;
+        private static DateTime _hybridKeyCacheUtc;
+        private static readonly object HybridKeyLock = new object();
+
+        // Ключ ML-KEM живёт до минуты: на YouTube рукопожатий REALITY десятки разом, и
+        // генерировать ключ на каждое слабой Lumia дорого. Повторное использование ключа
+        // декапсуляции ML-KEM безопасно (IND-CCA2), отпечаток X25519 при этом свой у каждого.
+        private static MlKem768DecapsulationKey HybridKey()
+        {
+            lock (HybridKeyLock)
+            {
+                if (_hybridKeyCache == null || (DateTime.UtcNow - _hybridKeyCacheUtc).TotalSeconds > 60)
+                {
+                    ProtoBackendWinRt.Install();
+                    _hybridKeyCache = MlKem768DecapsulationKey.Generate();
+                    _hybridKeyCacheUtc = DateTime.UtcNow;
+                }
+                return _hybridKeyCache;
+            }
+        }
         private List<byte> _transcript = new List<byte>();
         private byte[] _handshakeSecret, _clientHandshakeTrafficSecret, _serverHandshakeTrafficSecret;
         private byte[] _clientHandshakeKey, _clientHandshakeIv, _serverHandshakeKey, _serverAppIv;
@@ -943,12 +971,19 @@ namespace VlessVpnTask
                 AddExt(ms, 0x0017, new byte[0]);
                 // 4. renegotiation_info
                 AddExt(ms, 0xff01, new byte[] { 0x00 });
-                // 5. supported_groups: GREASE, x25519, secp256r1, secp384r1
-                AddExt(ms, 0x000a, new byte[] {
-                    0x00, 0x08,
-                    (byte)(gGroup >> 8), (byte)gGroup,
-                    0x00, 0x1d, 0x00, 0x17, 0x00, 0x18
-                });
+                // 5. supported_groups: GREASE, [X25519MLKEM768 — у REALITY], x25519, secp256r1, secp384r1
+                if (PlainTls)
+                    AddExt(ms, 0x000a, new byte[] {
+                        0x00, 0x08,
+                        (byte)(gGroup >> 8), (byte)gGroup,
+                        0x00, 0x1d, 0x00, 0x17, 0x00, 0x18
+                    });
+                else
+                    AddExt(ms, 0x000a, new byte[] {
+                        0x00, 0x0a,
+                        (byte)(gGroup >> 8), (byte)gGroup,
+                        0x11, 0xec, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18
+                    });
                 // 6. ec_point_formats: uncompressed
                 AddExt(ms, 0x000b, new byte[] { 0x01, 0x00 });
                 // 7. session_ticket
@@ -965,14 +1000,34 @@ namespace VlessVpnTask
                 });
                 // 11. signed_certificate_timestamp
                 AddExt(ms, 0x0012, new byte[0]);
-                // 12. key_share: GREASE(1 байт) + x25519(32 байта). GREASE-group совпадает с supported_groups.
-                byte[] ks = new byte[2 + 5 + 4 + 32];
-                int ksLen = 5 + 4 + 32; // длина client_shares
-                ks[0] = (byte)(ksLen >> 8); ks[1] = (byte)ksLen;
-                ks[2] = (byte)(gGroup >> 8); ks[3] = (byte)gGroup; ks[4] = 0x00; ks[5] = 0x01; ks[6] = 0x00;
-                ks[7] = 0x00; ks[8] = 0x1d; ks[9] = 0x00; ks[10] = 0x20;
-                System.Buffer.BlockCopy(_clientPublic, 0, ks, 11, 32);
-                AddExt(ms, 0x0033, ks);
+                // 12. key_share: GREASE(1 байт) + [X25519MLKEM768: ek ML-KEM ‖ x25519 — у REALITY]
+                //     + x25519(32 байта). Гибрид строго ПЕРЕД x25519 (так требует сервер REALITY
+                //     и так шлёт Chrome); x25519 в обоих — один и тот же ключ, как у Chrome.
+                byte[] hybrid = null;
+                if (!PlainTls)
+                {
+                    _hybridKey = HybridKey();
+                    hybrid = new byte[MlKem768.EncapsulationKeySize + 32];
+                    System.Buffer.BlockCopy(_hybridKey.EncapsulationKey, 0, hybrid, 0, MlKem768.EncapsulationKeySize);
+                    System.Buffer.BlockCopy(_clientPublic, 0, hybrid, MlKem768.EncapsulationKeySize, 32);
+                }
+                using (var ksMs = new MemoryStream())
+                {
+                    ksMs.WriteByte((byte)(gGroup >> 8)); ksMs.WriteByte((byte)gGroup); ksMs.WriteByte(0x00); ksMs.WriteByte(0x01); ksMs.WriteByte(0x00);
+                    if (hybrid != null)
+                    {
+                        ksMs.WriteByte(0x11); ksMs.WriteByte(0xec);
+                        ksMs.WriteByte((byte)(hybrid.Length >> 8)); ksMs.WriteByte((byte)hybrid.Length);
+                        ksMs.Write(hybrid, 0, hybrid.Length);
+                    }
+                    ksMs.WriteByte(0x00); ksMs.WriteByte(0x1d); ksMs.WriteByte(0x00); ksMs.WriteByte(0x20);
+                    ksMs.Write(_clientPublic, 0, 32);
+                    byte[] shares = ksMs.ToArray();
+                    byte[] ks = new byte[2 + shares.Length];
+                    ks[0] = (byte)(shares.Length >> 8); ks[1] = (byte)shares.Length;
+                    System.Buffer.BlockCopy(shares, 0, ks, 2, shares.Length);
+                    AddExt(ms, 0x0033, ks);
+                }
                 // 13. psk_key_exchange_modes: psk_dhe_ke
                 AddExt(ms, 0x002d, new byte[] { 0x01, 0x01 });
                 // 14. supported_versions.
@@ -1026,7 +1081,22 @@ namespace VlessVpnTask
 
         private void DeriveHandshakeKeys(byte[] serverShare)
         {
-            byte[] shared = Curve25519.GetSharedSecret(_clientPrivate, serverShare);
+            byte[] shared;
+            if (_hybridSelected)
+            {
+                // X25519MLKEM768: ответ сервера = шифртекст ML-KEM (1088) ‖ x25519 (32),
+                // общий секрет = секрет ML-KEM (32) ‖ секрет X25519 (32).
+                byte[] ct = new byte[MlKem768.CiphertextSize];
+                byte[] peerX = new byte[32];
+                System.Buffer.BlockCopy(serverShare, 0, ct, 0, ct.Length);
+                System.Buffer.BlockCopy(serverShare, ct.Length, peerX, 0, 32);
+                byte[] kem = _hybridKey.Decapsulate(ct);
+                byte[] ecdh = Curve25519.GetSharedSecret(_clientPrivate, peerX);
+                shared = new byte[64];
+                System.Buffer.BlockCopy(kem, 0, shared, 0, 32);
+                System.Buffer.BlockCopy(ecdh, 0, shared, 32, 32);
+            }
+            else shared = Curve25519.GetSharedSecret(_clientPrivate, serverShare);
             byte[] zeros = new byte[Tls13Crypto.HashLenOf(_sha384)];
             byte[] earlySecret = Tls13Crypto.HkdfExtract(_sha384, zeros, zeros);
             byte[] derived = Tls13Crypto.DeriveSecret(_sha384, earlySecret, "derived", new byte[0]);
@@ -1210,7 +1280,14 @@ namespace VlessVpnTask
                 if (type == 0x0033 && len >= 36) // key_share
                 {
                     int group = (hs[pos] << 8) | hs[pos + 1];
-                    if (group == 0x001d) serverShare = hs.Skip(pos + 4).Take(32).ToArray();
+                    int shareLen = (hs[pos + 2] << 8) | hs[pos + 3];
+                    if (group == 0x001d && shareLen == 32) { serverShare = hs.Skip(pos + 4).Take(32).ToArray(); _hybridSelected = false; }
+                    else if (group == 0x11ec && shareLen == MlKem768.CiphertextSize + 32 && _hybridKey != null)
+                    {
+                        serverShare = hs.Skip(pos + 4).Take(shareLen).ToArray();
+                        _hybridSelected = true;
+                        FileLog.W("[REALITY TLS 1.3] Сервер выбрал гибридный обмен X25519MLKEM768.");
+                    }
                 }
                 else if (type == 0x0010 && len >= 3) // ALPN
                 {

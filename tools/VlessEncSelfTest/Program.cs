@@ -23,7 +23,15 @@ namespace VlessEncSelfTest
         private static async Task<int> Main(string[] args)
         {
             InstallBackend();
-            if (args.Length >= 2 && args[0] == "live")
+            if (args.Length >= 1 && args[0] == "hybrid")
+            {
+                foreach (var h in args.Length >= 2 ? args.Skip(1) : new[] { "cloudflare.com", "www.google.com" })
+                {
+                    try { await HybridTlsTest(h); }
+                    catch (Exception ex) { Check($"гибрид на {h}: {ex.GetType().Name}: {ex.Message}", false); }
+                }
+            }
+            else if (args.Length >= 2 && args[0] == "live")
             {
                 await LiveTest(args[1], args.Length >= 3 ? int.Parse(args[2]) : 3);
             }
