@@ -1741,8 +1741,84 @@ namespace VlessApp
             }
             catch (Exception ex)
             {
-                StatusText.Text = "Ошибка импорта: " + ex.Message;
+                string details;
+                string why = DescribeNetError(ex, out details);
+                StatusText.Text = "Ошибка импорта: " + why;
+                AppLog.W("[ИМПОРТ] Ошибка буфера обмена: " + details);
+                await ShowImportErrorAsync("Не удалось добавить", why);
             }
+        }
+
+        // Ошибка скачивания подписки — понятной фразой и с кодом Windows. Строка состояния
+        // на главном экране скрыта, поэтому раньше неудачный импорт выглядел так, будто
+        // ничего не произошло, и в журнал не попадало ни слова — например, отказ телефона
+        // доверять сертификату сервера подписки было не отличить от пустой подписки.
+        private static string DescribeNetError(Exception ex, out string details)
+        {
+            var parts = new List<string>();
+            string human = null;
+            for (var e = ex; e != null; e = e.InnerException)
+            {
+                uint hr = unchecked((uint)e.HResult);
+                parts.Add(e.GetType().Name + " 0x" + hr.ToString("X8") + ": " + (e.Message ?? "").Trim());
+                if (human == null) human = ExplainNetHResult(hr);
+                if (human == null && e is TaskCanceledException) human = "сервер подписки не ответил за 25 секунд";
+            }
+            details = string.Join(" ← ", parts);
+            if (human == null && ex is System.Net.Http.HttpRequestException && (ex.Message ?? "").Contains("status code"))
+                human = "сервер подписки ответил ошибкой: " + ex.Message;
+            return human ?? ex.Message;
+        }
+
+        private static string ExplainNetHResult(uint hr)
+        {
+            switch (hr)
+            {
+                case 0x80072F0D:
+                case 0x800B0109:
+                    return "телефон не доверяет сертификату сервера подписки: его выдал центр, которого нет в хранилище Windows 10 Mobile";
+                case 0x800B010A:
+                    return "телефон не смог построить цепочку сертификата сервера подписки до доверенного корня";
+                case 0x80072F06:
+                case 0x800B010F:
+                    return "сертификат сервера подписки выдан на другое имя";
+                case 0x80072F05:
+                case 0x800B0101:
+                    return "сертификат сервера подписки просрочен или ещё не действует — проверьте дату и время на телефоне";
+                case 0x80092012:
+                case 0x80092013:
+                    return "телефон не смог проверить, не отозван ли сертификат сервера подписки";
+                case 0x80072F8F:
+                case 0x80072F7D:
+                case 0x80072F17:
+                    return "защищённое соединение с сервером подписки не установилось (сертификат или шифры)";
+                case 0x80072EE7:
+                    return "имя сервера подписки не нашлось в DNS";
+                case 0x80072EFD:
+                case 0x80072EFE:
+                case 0x80072EFF:
+                    return "не удалось подключиться к серверу подписки";
+                case 0x80072EE2:
+                    return "сервер подписки не ответил вовремя";
+            }
+            return null;
+        }
+
+        private async Task ShowImportErrorAsync(string title, string why)
+        {
+            var dlg = new ContentDialog
+            {
+                Title = title,
+                Content = why + "\n\nПодробности — в файле " + AppLog.LogFileName + ".",
+                CloseButtonText = "ОК"
+            };
+            await ShowFlowDialogAsync(dlg, "ошибка импорта");
+        }
+
+        private static string HostOf(string text)
+        {
+            Uri u;
+            return Uri.TryCreate((text ?? "").Trim(), UriKind.Absolute, out u) ? u.Host + (u.IsDefaultPort ? "" : ":" + u.Port) : "";
         }
 
         private async void ScanQrCode_Click(object sender, RoutedEventArgs e)
@@ -2055,10 +2131,14 @@ namespace VlessApp
             }
             catch (Exception ex)
             {
-                StatusText.Text = "Ошибка импорта: " + ex.Message;
+                string details;
+                string why = DescribeNetError(ex, out details);
+                StatusText.Text = "Ошибка импорта: " + why;
+                AppLog.W("[ИМПОРТ] Ошибка" + (HostOf(text).Length > 0 ? " («" + HostOf(text) + "»)" : "") + ": " + details);
                 // Для ссылок Amnezia показываем лог обмена: причина отказа
                 // почти всегда в теле ответа шлюза, а не в тексте исключения.
                 if (AmneziaLink.IsAmneziaLink(text)) await ShowAmneziaErrorAsync(ex);
+                else await ShowImportErrorAsync("Не удалось добавить", why);
             }
             finally
             {
@@ -2711,7 +2791,7 @@ namespace VlessApp
             var group = button?.DataContext as ProfileGroup;
             if (group != null)
             {
-                await PerformSubscriptionUpdateAsync(group.Key);
+                await PerformSubscriptionUpdateAsync(group.Key, true);
             }
         }
 
@@ -2737,7 +2817,9 @@ namespace VlessApp
                    !group.StartsWith("vpn://", StringComparison.OrdinalIgnoreCase);
         }
 
-        private async Task PerformSubscriptionUpdateAsync(string url)
+        // interactive — обновление по кнопке: об ошибке говорим окном. Автообновление раз в
+        // час только пишет её в журнал, чтобы не всплывать окнами без спроса.
+        private async Task PerformSubscriptionUpdateAsync(string url, bool interactive)
         {
             if (!IsRefreshableGroup(url)) return;
 
@@ -2773,7 +2855,11 @@ namespace VlessApp
             }
             catch (Exception ex)
             {
-                StatusText.Text = "Ошибка обновления: " + ex.Message;
+                string details;
+                string why = DescribeNetError(ex, out details);
+                StatusText.Text = "Ошибка обновления: " + why;
+                AppLog.W("[ПОДПИСКА] Обновление «" + HostOf(url) + "»" + (interactive ? "" : " (авто)") + ": ошибка: " + details);
+                if (interactive) await ShowImportErrorAsync("Не удалось обновить подписку", why);
             }
         }
 
@@ -2791,7 +2877,7 @@ namespace VlessApp
                 System.Diagnostics.Debug.WriteLine($"[AUTO-UPDATE] Запуск автообновления: {subscriptionsToUpdate.Count}");
                 foreach (var url in subscriptionsToUpdate)
                 {
-                    await PerformSubscriptionUpdateAsync(url);
+                    await PerformSubscriptionUpdateAsync(url, false);
                 }
             }
         }
