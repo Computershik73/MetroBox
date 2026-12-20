@@ -124,12 +124,16 @@
                  кнопка уменьшается, кольца и подписи гаснут — место достаётся списку.
                  Прозрачность колец и видимость таймера код меняет сам, поэтому затухание
                  висит на обёртках RingsHost и BtnLabels, а не на них. -->
-            <Grid x:Name="SphereZone" Grid.Row="1" Height="240" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,10,0,10">
-                <Grid x:Name="SphereScaleHost" RenderTransformOrigin="0.5,0.5">
+            <!-- Сфера лежит на Canvas: Grid обрезал бы её по высоте сжатой строки ещё ДО
+                 уменьшения (так на 1.5.1.4 срезались кольца и края кнопки). Canvas не режет
+                 детей; центр сферы держит на середине строки PositionSphere(). -->
+            <Grid x:Name="SphereZone" Grid.Row="1" Height="240" Margin="0,10,0,10">
+                <Canvas x:Name="SphereCanvas" SizeChanged="SphereCanvas_SizeChanged">
+                <Grid x:Name="SphereScaleHost" Width="220" Height="240" RenderTransformOrigin="0.5,0.5">
                     <Grid.RenderTransform>
                         <ScaleTransform x:Name="SphereScale"/>
                     </Grid.RenderTransform>
-                    <Grid x:Name="RingsHost">
+                    <Grid x:Name="RingsHost" IsHitTestVisible="False">
                         <Border x:Name="GlowRing1" Width="220" Height="220" CornerRadius="110" BorderThickness="1" BorderBrush="#2563EB" Opacity="0.1"/>
                         <Border x:Name="GlowRing2" Width="190" Height="190" CornerRadius="95" BorderThickness="1.5" BorderBrush="#2563EB" Opacity="0.25"/>
                     </Grid>
@@ -148,6 +152,7 @@
                         </StackPanel>
                     </Button>
                 </Grid>
+                </Canvas>
             </Grid>
 
             <!-- ВСПОМОГАТЕЛЬНЫЕ ПОДПИСИ -->
@@ -390,7 +395,7 @@
                         <StackPanel>
                             <!-- Название приложения (MetroBox) -->
                             <TextBlock Text="MetroBox" FontSize="28" FontWeight="Bold" Foreground="#3B82F6" HorizontalAlignment="Center"/>
-                            <TextBlock Text="Версия 1.5.1.4" FontSize="12" Foreground="#6B7280" HorizontalAlignment="Center" Margin="0,4,0,20"/>
+                            <TextBlock Text="Версия 1.5.1.5" FontSize="12" Foreground="#6B7280" HorizontalAlignment="Center" Margin="0,4,0,20"/>
 
                             <!-- Описание -->
                             <TextBlock Text="Современный клиент VLESS VPN для устройств под управлением Windows 10 Mobile." 

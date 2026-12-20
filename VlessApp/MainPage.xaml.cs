@@ -248,10 +248,22 @@ namespace VlessApp
             SphereZone.Margin = new Thickness(0, pad, 0, pad);
             SphereScale.ScaleX = SphereScale.ScaleY = 1 - (1 - SphereMinScale) * t;
             RingsHost.Opacity = 1 - t;
-            BtnLabels.Opacity = Math.Max(0, 1 - t * 1.6);
-            // Подписи гаснут, но место держат — значок съезжает к центру круга.
-            PowerIconShift.Y = t * (BtnLabels.ActualHeight + 8) / 2;
+            // Подпись гаснет в первой трети пути и только потом значок съезжает к центру
+            // круга (место подписи остаётся занятым) — иначе они наезжали друг на друга.
+            BtnLabels.Opacity = Math.Max(0, 1 - t * 3);
+            double shift = Math.Max(0, Math.Min(1, (t - 0.2) / 0.5));
+            PowerIconShift.Y = shift * (BtnLabels.ActualHeight + 8) / 2;
+            PositionSphere();
         }
+
+        // Центр сферы — по центру строки: Canvas сам детей не выравнивает.
+        private void PositionSphere()
+        {
+            Canvas.SetLeft(SphereScaleHost, (SphereCanvas.ActualWidth - SphereScaleHost.Width) / 2);
+            Canvas.SetTop(SphereScaleHost, (SphereZone.Height - SphereScaleHost.Height) / 2);
+        }
+
+        private void SphereCanvas_SizeChanged(object sender, SizeChangedEventArgs e) { PositionSphere(); }
 
         private static T FindDescendant<T>(DependencyObject root) where T : DependencyObject
         {
