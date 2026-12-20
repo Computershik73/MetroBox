@@ -1969,10 +1969,11 @@ namespace VlessApp
 
                     UpdateGroupedUI();
                     await SaveProfilesAsync();
-                    AppLog.W($"[ИМПОРТ] Добавлено {newProfiles.Count} шт., групп: " +
+                    int servers = VlessProfile.CountServers(newProfiles);
+                    AppLog.W($"[ИМПОРТ] Добавлено {servers} шт., групп: " +
                              string.Join(", ", newProfiles.Select(p => p.SubscriptionGroup).Distinct()));
-                    StatusText.Text = $"Импортировано {newProfiles.Count} серверов";
-                    await ShowImportReportAsync(newProfiles.Count);
+                    StatusText.Text = $"Импортировано {servers} серверов";
+                    await ShowImportReportAsync(servers);
                 }
                 else
                 {
@@ -2099,7 +2100,7 @@ namespace VlessApp
         {
             var grid = sender as Grid;
             var profile = grid?.DataContext as VlessProfile;
-            if (profile == null) return;
+            if (profile == null || profile.IsSeparator) return;
 
             // Строка страны Amnezia без конфига: сначала получаем его у шлюза.
             if (profile.AmneziaNotIssued)
@@ -2113,7 +2114,7 @@ namespace VlessApp
 
         private void SelectProfile(VlessProfile profile)
         {
-            if (profile == null || string.IsNullOrEmpty(profile.Address)) return;
+            if (profile == null || profile.IsSeparator || string.IsNullOrEmpty(profile.Address)) return;
 
             _selectedProfile = profile;
 
@@ -2696,7 +2697,7 @@ namespace VlessApp
 
                     UpdateGroupedUI();
                     await SaveProfilesAsync();
-                    StatusText.Text = $"Подписка успешно обновлена! Найдено {newProfiles.Count} серверов.";
+                    StatusText.Text = $"Подписка успешно обновлена! Найдено {VlessProfile.CountServers(newProfiles)} серверов.";
                 }
                 else
                 {
@@ -3039,7 +3040,7 @@ namespace VlessApp
             var group = menuItem?.DataContext as ProfileGroup;
             if (group == null) return;
 
-            int count = _allProfiles.Count(p => p.SubscriptionGroup == group.Key);
+            int count = _allProfiles.Count(p => p.SubscriptionGroup == group.Key && !p.IsSeparator);
             var dialog = new ContentDialog
             {
                 Title = "Удалить подписку?",
@@ -3072,6 +3073,7 @@ namespace VlessApp
                 StatusText.Text = "Пингуем...";
                 foreach (var profile in group)
                 {
+                    if (profile.IsSeparator) continue;
                     bool measurable = !profile.AmneziaNotIssued && !profile.IsAmneziaWg
                                       && !string.IsNullOrEmpty(profile.Address) && profile.Port > 0;
                     await PingServerAsync(profile);
@@ -3229,7 +3231,7 @@ namespace VlessApp
 
             if (!string.IsNullOrEmpty(lastAddress) && lastPort.HasValue)
             {
-                _selectedProfile = _allProfiles.FirstOrDefault(p => p.Address == lastAddress && p.Port == lastPort.Value);
+                _selectedProfile = _allProfiles.FirstOrDefault(p => !p.IsSeparator && p.Address == lastAddress && p.Port == lastPort.Value);
                 if (_selectedProfile != null)
                 {
                     _selectedProfile.IsSelected = true;
@@ -3242,6 +3244,7 @@ namespace VlessApp
 
         private async System.Threading.Tasks.Task PingServerAsync(VlessProfile profile)
         {
+            if (profile == null || profile.IsSeparator) return;   // разделитель — не сервер
             // AmneziaWG работает по UDP, и точка входа лежит внутри конфига
             // WireGuard, а не в Address. TCP-проба тут бессмысленна: HostName
             // с пустым адресом бросала исключение, и пользователь видел

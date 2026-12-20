@@ -168,6 +168,24 @@ namespace VlessApp
         [IgnoreDataMember]
         public bool IsPlainVless => !IsTrojan && !IsVmess && !IsHysteria2 && !IsShadowsocks && !IsAmneziaWg;
 
+        // Разделитель в списке: панели (Happ и др.) кладут в подписку «сервер» с адресом
+        // 0.0.0.0, чьё имя — подзаголовок вроде «⬇️ Внизу Домашние (Wi-Fi) ⬇️». Подключиться
+        // к 0.0.0.0 нельзя, поэтому признак берётся прямо из адреса — так он верен и для
+        // ссылок, и для JSON, и для профилей, сохранённых прежними версиями.
+        [IgnoreDataMember]
+        public bool IsSeparator => IsSeparatorAddress(Address);
+
+        public static bool IsSeparatorAddress(string address)
+        {
+            return string.Equals((address ?? "").Trim(), "0.0.0.0", StringComparison.Ordinal);
+        }
+
+        [IgnoreDataMember]
+        public Visibility ItemVisibility => IsSeparator ? Visibility.Collapsed : Visibility.Visible;
+
+        [IgnoreDataMember]
+        public Visibility SeparatorVisibility => IsSeparator ? Visibility.Visible : Visibility.Collapsed;
+
         [IgnoreDataMember]
         public bool HasVlessEncryption => IsPlainVless && VlessVpnTask.VlessEncryptionInfo.IsSupported(Encryption);
 
@@ -321,7 +339,7 @@ namespace VlessApp
         private static readonly Dictionary<string, string> UnsupportedSchemes =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            { "hysteria",  "протокол Hysteria не реализован (нужен QUIC/UDP)" },
+            { "hysteria",  "Hysteria 1 не поддерживается (есть только Hysteria 2: hysteria2:// и hy2://)" },
             { "tuic",      "протокол TUIC не реализован (нужен QUIC/UDP)" },
             { "anytls",    "протокол AnyTLS не реализован" },
             { "shadowtls", "протокол ShadowTLS не реализован" },
@@ -479,6 +497,12 @@ namespace VlessApp
         // иначе это всплывёт только как «сервер не отвечает».
         private static void Report(VlessProfile p)
         {
+            if (p.IsSeparator)
+            {
+                AppLog.W("  — разделитель «" + (p.Name ?? "") + "»");
+                return;
+            }
+
             AppLog.W("  + " + Describe(p));
 
             string bad = WhyUnsupportedTransport(p);
@@ -563,6 +587,21 @@ namespace VlessApp
                 AppLog.W("  vless://-ссылка не разобралась: " + ex.Message);
                 return null;
             }
+        }
+
+        // Сколько в списке настоящих серверов — без разделителей.
+        public static int CountServers(IEnumerable<VlessProfile> list)
+        {
+            int n = 0;
+            foreach (var p in list) if (p != null && !p.IsSeparator) n++;
+            return n;
+        }
+
+        private static string SeparatorNote(IEnumerable<VlessProfile> list)
+        {
+            int n = 0;
+            foreach (var p in list) if (p != null && p.IsSeparator) n++;
+            return n > 0 ? " (+ разделителей: " + n + ")" : "";
         }
 
         private static string NoneToEmpty(string enc)
@@ -1526,7 +1565,7 @@ namespace VlessApp
                     p.SubscriptionGroup = groupName;
                 }
                 Debug.WriteLine($"[PARSER] ИТОГО импортировано из JSON: {jsonList.Count}");
-                AppLog.W($"Итог «{groupName}»: добавлено {jsonList.Count}, пропущено {LastImport.Skipped.Count}"
+                AppLog.W($"Итог «{groupName}»: добавлено {CountServers(jsonList)}{SeparatorNote(jsonList)}, пропущено {LastImport.Skipped.Count}"
                          + (LastImport.Skipped.Count > 0 ? " (" + LastImport.SkippedSummary() + ")" : ""));
                 return jsonList;
             }
@@ -1643,7 +1682,7 @@ namespace VlessApp
             }
 
             Debug.WriteLine($"[PARSER] ИТОГО импортировано профилей: {list.Count}");
-            AppLog.W($"Итог «{groupName}»: добавлено {list.Count}, пропущено {LastImport.Skipped.Count}"
+            AppLog.W($"Итог «{groupName}»: добавлено {CountServers(list)}{SeparatorNote(list)}, пропущено {LastImport.Skipped.Count}"
                      + (LastImport.Skipped.Count > 0 ? " (" + LastImport.SkippedSummary() + ")" : ""));
             return list;
         }
@@ -1901,6 +1940,13 @@ namespace VlessApp
                                                 if (profile != null) { list.Add(profile); Report(profile); }
                                                 else Skip("trojan", "outbound не разобрался: нет пароля или адреса");
                                             }
+                                            else if (string.Equals(proto, "hysteria", StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                string whyHy;
+                                                var profile = ParseHysteriaOutbound(outObj, remarks, out whyHy);
+                                                if (profile != null) { list.Add(profile); Report(profile); }
+                                                else Skip("hysteria", whyHy);
+                                            }
                                             else if (!string.IsNullOrEmpty(proto) &&
                                                      !string.Equals(proto, "freedom", StringComparison.OrdinalIgnoreCase) &&
                                                      !string.Equals(proto, "direct", StringComparison.OrdinalIgnoreCase) &&
@@ -2076,6 +2122,83 @@ namespace VlessApp
             catch (Exception ex)
             {
                 Debug.WriteLine($"[PARSE TROJAN OUTBOUND ERROR] {ex.Message}");
+                return null;
+            }
+        }
+
+        // Нативный Hysteria 2 в конфигах xray 26+ (так его отдают панели в JSON-подписках):
+        // {"protocol":"hysteria","settings":{"version":2,"address","port"},
+        //  "streamSettings":{"network":"hysteria","hysteriaSettings":{"version":2,"auth"},
+        //   "security":"tls","tlsSettings":{"serverName","alpn":["h3"]},
+        //   "finalmask":{"udp":[{"type":"salamander","settings":{"password"}}, {"type":"udphop",…}]}}}
+        // Раньше протокол «hysteria» считался неподдерживаемым, и такие серверы пропадали.
+        private static VlessProfile ParseHysteriaOutbound(JsonObject outObj, string remarks, out string why)
+        {
+            why = null;
+            try
+            {
+                var settings = GetJsonObject(outObj, "settings");
+                var ss = GetJsonObject(outObj, "streamSettings");
+                var hs = GetJsonObject(ss, "hysteriaSettings");
+                int version = GetJsonInt(settings, "version", 0);
+                if (version == 0) version = GetJsonInt(hs, "version", 2);
+                if (version != 2)
+                {
+                    why = "Hysteria версии " + version + " не поддерживается (есть только Hysteria 2)";
+                    return null;
+                }
+
+                var p = new VlessProfile
+                {
+                    Name = remarks, Protocol = "hysteria2", Uuid = "", Type = "quic", Security = "tls",
+                    Address = GetJsonString(settings, "address"),
+                    Port = GetJsonInt(settings, "port", 443),
+                    Password = GetJsonString(hs, "auth")
+                };
+                p.Sni = GetJsonString(GetJsonObject(ss, "tlsSettings"), "serverName");
+                if (string.IsNullOrEmpty(p.Sni) && !IsIpLiteral(p.Address)) p.Sni = p.Address;
+
+                var masks = GetJsonArray(GetJsonObject(ss, "finalmask"), "udp");
+                if (masks != null)
+                {
+                    foreach (var m in masks)
+                    {
+                        if (m.ValueType != JsonValueType.Object) continue;
+                        var mo = m.GetObject();
+                        string type = GetJsonString(mo, "type").Trim().ToLowerInvariant();
+                        var ms = GetJsonObject(mo, "settings");
+                        if (type == "salamander")
+                        {
+                            // С packetSize это уже Gecko — другая обфускация с иным форматом пакетов.
+                            if (ms != null && ms.ContainsKey("packetSize"))
+                            {
+                                why = "обфускация Gecko (salamander с packetSize) не поддерживается";
+                                return null;
+                            }
+                            p.ObfsPassword = GetJsonString(ms, "password");
+                        }
+                        else if (type == "udphop")
+                        {
+                            AppLog.W("    прыжки портов (udphop) не поддерживаются — используется порт " + p.Port);
+                        }
+                        else
+                        {
+                            why = "UDP-маска «" + type + "» не поддерживается";
+                            return null;
+                        }
+                    }
+                }
+
+                if (string.IsNullOrEmpty(p.Address) || string.IsNullOrEmpty(p.Password))
+                {
+                    why = "outbound не разобрался: нет адреса или пароля (hysteriaSettings.auth)";
+                    return null;
+                }
+                return p;
+            }
+            catch (Exception ex)
+            {
+                why = "outbound не разобрался: " + ex.Message;
                 return null;
             }
         }
