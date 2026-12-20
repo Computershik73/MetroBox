@@ -4,6 +4,12 @@ VPN-клиент для Windows 10 Mobile: VLESS (REALITY, Vision, xhttp, gRPC, 
 
 *A VPN client for Windows 10 Mobile. English version below.*
 
+<p align="center">
+  <img src="docs/screenshots/connected-ping.webp" width="300" alt="MetroBox: подключено, настоящий пинг серверов / connected, real ping of servers">
+  &nbsp;&nbsp;
+  <img src="docs/screenshots/subscription-ping.webp" width="300" alt="MetroBox: подписка и пинг через каждый сервер / a subscription and per-server ping">
+</p>
+
 ## Возможности
 
 **Протоколы**
