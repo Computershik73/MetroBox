@@ -377,7 +377,13 @@ namespace VlessVpnTask
             if (plain == null) return end;                                // не расшифровался — молча отбрасываем
 
             _lastRecv = DateTime.UtcNow;
-            if (sp.Received.Contains((long)pn)) return end;               // дубликат
+            if (sp.Received.Contains((long)pn)) { if (sp.Level == 2) RxDuplicates++; return end; }   // дубликат
+            if (sp.Level == 2)
+            {
+                RxPackets++;
+                if (sp.AnyReceived && pn < sp.LargestRecv) RxOutOfOrder++;
+                else if (sp.AnyReceived && pn > sp.LargestRecv + 1) RxGaps += (long)(pn - sp.LargestRecv - 1);
+            }
             if (!sp.AnyReceived || pn > sp.LargestRecv) { sp.LargestRecv = pn; sp.LargestRecvTime = _lastRecv; }
             sp.AnyReceived = true;
             sp.Received.Add((long)pn, (long)pn);
@@ -994,6 +1000,7 @@ namespace VlessVpnTask
             if (ack != null && (ackDue || o.Count > 0))
             {
                 o.InsertRange(0, ack);
+                if (sp.Level == 2) AcksSent++;
                 sp.AckPending = false; sp.AckElicitingUnacked = 0; sp.AckDeadline = DateTime.MaxValue;
             }
 
@@ -1455,13 +1462,21 @@ namespace VlessVpnTask
             return true;
         }
 
+        // Приём (1-RTT): пакеты, пришедшие не по порядку, дыры в номерах (за вычетом тех, что
+        // потом догнали), повторы и наши ACK — по ним видно, что творится на пути к нам.
+        public long RxPackets, RxOutOfOrder, RxGaps, RxDuplicates, AcksSent;
+
         public string Stats()
         {
             lock (_lock)
             {
+                long lostDown = Math.Max(0, RxGaps - RxOutOfOrder);
+                string rx = ". Приём: пакетов " + RxPackets + ", не по порядку " + RxOutOfOrder + ", не дошло ≈" + lostDown +
+                            (RxPackets > 0 ? " (" + (lostDown * 100.0 / (RxPackets + lostDown)).ToString("F1") + "%)" : "") +
+                            ", повторов " + RxDuplicates + ", ACK отправлено " + AcksSent;
                 return "RTT " + (int)_srtt + " мс, окно " + _cwnd / 1024 + " КБ, потеряно пакетов " + PacketsLost +
                        " (из них ложно " + SpuriousLosses + ")" +
-                       ", принято " + BytesReceived / 1024 + " КБ, отправлено " + BytesSent / 1024 + " КБ";
+                       ", принято " + BytesReceived / 1024 + " КБ, отправлено " + BytesSent / 1024 + " КБ" + rx;
             }
         }
     }

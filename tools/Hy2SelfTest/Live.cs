@@ -31,7 +31,9 @@ namespace Hy2SelfTest
 
             var sw = Stopwatch.StartNew();
             var udp = new UdpClientTransport(new IPEndPoint(ip, u.Port), 0, ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any);
-            var opts = new Hy2Options { Password = Uri.UnescapeDataString(u.UserInfo), Sni = sni, ObfsPassword = obfs, ConnectTimeoutMs = 10000 };
+            var opts = new Hy2Options { Password = Uri.UnescapeDataString(u.UserInfo), Sni = sni, ObfsPassword = obfs, ConnectTimeoutMs = 10000,
+                RxBytesPerSec = long.TryParse(Environment.GetEnvironmentVariable("HY2_RX"), out var rxv) ? rxv : 0 };
+            if (opts.RxBytesPerSec > 0) Console.WriteLine($"  (сообщаю серверу приём {opts.RxBytesPerSec * 8 / 1e6:F0} Мбит/с — Brutal)");
             var log = new StringBuilder();
             var c = await Hy2Client.ConnectAsync(opts, udp, s => { lock (log) log.AppendLine("    " + s); });
             if (c.Error != null)

@@ -18,6 +18,9 @@ namespace VlessVpnTask
         public string ObfsPassword;      // Salamander; пусто — без обфускации
         public int MaxDatagram = 1232;   // полезная нагрузка UDP: безопасно для IPv6 и мобильных сетей
         public int ConnectTimeoutMs = 10000;
+        // Hysteria-CC-RX: сколько клиент готов принимать, байт/с. 0 — «не знаю»: сервер ведёт BBR.
+        // Число — сервер шлёт по Brutal с этой скоростью (не больше своего предела).
+        public long RxBytesPerSec;
     }
 
     // Salamander: [соль 8 байт][нагрузка XOR BLAKE2b-256(пароль ‖ соль)].
@@ -104,7 +107,7 @@ namespace VlessVpnTask
                     new KeyValuePair<string, string>(":authority", "hysteria"),
                     new KeyValuePair<string, string>(":path", "/auth"),
                     new KeyValuePair<string, string>("hysteria-auth", o.Password ?? ""),
-                    new KeyValuePair<string, string>("hysteria-cc-rx", "0"),   // 0 — сервер ведёт свой CC (BBR)
+                    new KeyValuePair<string, string>("hysteria-cc-rx", o.RxBytesPerSec > 0 ? o.RxBytesPerSec.ToString() : "0"),   // 0 — сервер ведёт свой CC (BBR)
                     new KeyValuePair<string, string>("hysteria-padding", RandomPadding(256, 2048))
                 };
                 await req.WriteAsync(Http3.Frame(Http3.FrameHeaders, Qpack.Encode(headers)));
