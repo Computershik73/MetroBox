@@ -50,6 +50,7 @@ namespace VlessVpnTask
                 _prepared = true;
                 FileLog.FileBase = "probelog";
                 NetDiag.Muted = true;
+                RealityTls13Stream.GateOff = true;
                 ProtoBackendWinRt.Install();
             }
         }
@@ -60,8 +61,10 @@ namespace VlessVpnTask
             public IDirectConn Outer;
             public Hy2Client Hy2;
             public UdpTransportWinRt Udp;
+            public readonly List<VlessConfig> Configs = new List<VlessConfig>();
             public void CloseAll()
             {
+                foreach (var c in Configs) c.Abandoned = true;
                 try { Conn?.Close(); } catch { }
                 try { Outer?.Close(); } catch { }
                 try { Hy2?.Conn?.Close("проба окончена"); } catch { }
@@ -97,13 +100,14 @@ namespace VlessVpnTask
             }
 
             var h = new Holder();
+            h.Configs.Add(cfg);
             var sw = Stopwatch.StartNew();
             Task<bool> work = cfg.IsHysteria2 ? ProbeHy2Async(cfg, h, timeoutMs) : ProbeTcpAsync(cfg, h);
             if (await Task.WhenAny(work, Task.Delay(timeoutMs)) != work)
             {
                 h.CloseAll();
                 var _ = work.ContinueWith(t => { var e = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
-                FileLog.Important($"[PROBE] {cfg.Address}:{cfg.Port}: нет ответа за {timeoutMs} мс.");
+                FileLog.Important($"[PROBE] {cfg.ProtocolLabel} {cfg.Type}/{cfg.Security} {cfg.Address}:{cfg.Port}: нет ответа за {timeoutMs} мс.");
                 return Timeout;
             }
             bool ok;
@@ -147,7 +151,9 @@ namespace VlessVpnTask
                 h.Outer = outer;
                 outer.ConfigureDirectIp(exitIp, false, (ushort)cfg.ChainExitPort);
                 if (!await outer.StartAsync()) return false;
-                var inner = new VlessConnection(cfg.CloneForChainExit(), null);
+                var innerCfg = cfg.CloneForChainExit();
+                h.Configs.Add(innerCfg);
+                var inner = new VlessConnection(innerCfg, null);
                 inner.UseChainTransport(outer);
                 conn = inner;
             }

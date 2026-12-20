@@ -270,7 +270,7 @@ namespace VlessVpnTask
                 try { reader.Dispose(); } catch { }
                 try { sock.Dispose(); } catch { }
 
-                if (rs.ServerFellBack && attempt < maxAttempts)
+                if (rs.ServerFellBack && attempt < maxAttempts && !_cfg.Abandoned)
                 {
                     FileLog.W($"[H2MUX] Reality fallback туннеля (попытка {attempt}) — быстрый повтор.");
                     continue;
@@ -848,6 +848,7 @@ namespace VlessVpnTask
         {
             for (int attempt = 0; attempt <= MaxConnsPerServer; attempt++)
             {
+                if (cfg.Abandoned) return null;   // проба пинга уже снята по таймауту
                 H2MuxTransport t = PickOrCreate(cfg);
                 if (t == null) return null;
                 if (!await t.EnsureStartedAsync()) { Remove(t); continue; }

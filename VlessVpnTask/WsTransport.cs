@@ -136,6 +136,12 @@ namespace VlessVpnTask
                         _out = _socket.OutputStream.AsStreamForWrite(81920);
                         FileLog.Important($"[WS] TLS 1.3 поднят своим стеком к {sni}:{_cfg.Port}. Апгрейд WebSocket...");
                     }
+                    else if (_cfg.Abandoned)
+                    {
+                        // Проба пинга уже снята по таймауту — запасной путь ей не нужен.
+                        Close();
+                        return false;
+                    }
                     else
                     {
                         // Запасной путь: сервер может не поддерживать TLS 1.3 — пробуем системный

@@ -93,6 +93,11 @@ namespace VlessVpnTask
         // (VlessVpnPlugin.ServerIp); настоящий пинг проверяет много серверов сразу и кладёт
         // адрес каждому в свой конфиг (ResolvedIp). Имя для SNI/Host остаётся в Address.
         public string ResolvedIp { get; set; }
+
+        // Проба настоящего пинга снята по таймауту: повторы и запасные пути (H2MuxRegistry,
+        // быстрый повтор после fallback REALITY, системный TLS у WebSocket) больше не нужны.
+        // Без этого брошенная проба продолжала стучаться в молчащий сервер ещё десятки секунд.
+        internal volatile bool Abandoned;
         public string ConnectHost
         {
             get

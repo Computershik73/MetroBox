@@ -414,8 +414,16 @@ namespace VlessVpnTask
         // со сроком они обрывались, хотя TCP до сервера уже был открыт. Поэтому у них срока
         // нет, как было раньше, а у Connect — 8 с и его токен отмены. false — место не
         // досталось, рукопожатие считается неудавшимся, а LeaveHandshakeGate звать НЕЛЬЗЯ.
+        // Очередь нужна туннелю, где все соединения идут к одному серверу. Настоящий пинг
+        // (RealDelayProbe, процесс приложения) ходит к разным серверам, и место в очереди
+        // держится всё рукопожатие, включая ожидание ServerHello: молчащий сервер на 8 с
+        // задерживал замер соседей, и быстрые серверы показывали по 4–5 с. Число проб пинг
+        // ограничивает сам, поэтому в его процессе очередь выключена.
+        internal static bool GateOff;
+
         public static async Task<bool> EnterHandshakeGateAsync(int timeoutMs, System.Threading.CancellationToken ct)
         {
+            if (GateOff) return true;
             if (HandshakeGate.Wait(0)) return true;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             try
@@ -437,6 +445,7 @@ namespace VlessVpnTask
 
         public static void LeaveHandshakeGate()
         {
+            if (GateOff) return;
             try { HandshakeGate.Release(); } catch { }
         }
 
@@ -1853,7 +1862,7 @@ namespace VlessVpnTask
                     }
 
                     bool quickRetryable = _realityStream.ServerFellBack || _realityStream.AlertBeforeServerHello;
-                    if (quickRetryable && attempt < maxRealityAttempts)
+                    if (quickRetryable && attempt < maxRealityAttempts && !_cfg.Abandoned)
                     {
                         FileLog.W(_realityStream.AlertBeforeServerHello
                             ? $"[VLESS CONN] Alert вместо ServerHello на попытке {attempt} — быстрый повтор."
