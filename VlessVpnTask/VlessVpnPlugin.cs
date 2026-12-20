@@ -776,11 +776,13 @@ namespace VlessVpnTask
                 // Российские сервисы, не пускающие иностранные IP, — мимо VPN (NatEngine → BypassConn).
                 bool bypassOn = true;
                 try { if (localSettings.Values["v_BypassEnabled"] is bool bb) bypassOn = bb; } catch { }
-                BypassRules.Current = bypassOn ? BypassRules.Build(true, _config.BypassDomains) : null;
-                FileLog.Important(bypassOn
-                    ? $"[BYPASS] Мимо VPN: {BypassRules.Current.Count} правил (встроенный список российских сервисов"
-                      + (string.IsNullOrEmpty(_config.BypassDomains) ? "" : " + правила подписки") + ")."
-                    : "[BYPASS] Выключено: весь трафик идёт через VPN.");
+                bool rulesFromSub = false;
+                BypassRules.Current = bypassOn ? BypassRules.ForSession(_config.BypassDomains, out rulesFromSub) : null;
+                FileLog.Important(!bypassOn
+                    ? "[BYPASS] Выключено: весь трафик идёт через VPN."
+                    : rulesFromSub
+                        ? $"[BYPASS] Мимо VPN: {BypassRules.Current.Count} правил подписки (встроенный список не нужен — решает провайдер)."
+                        : $"[BYPASS] Мимо VPN: встроенный список российских сервисов, {BypassRules.Current.Count} правил (у подписки своих нет).");
 
                 _natEngine = new NatEngine();
                 _natEngine.Channel = _channel;

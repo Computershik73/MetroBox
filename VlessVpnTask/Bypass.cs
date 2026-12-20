@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Text;
 
@@ -85,6 +85,18 @@ namespace VlessVpnTask
             foreach (var k in _keyword)
                 if (d.IndexOf(k, StringComparison.Ordinal) >= 0) return true;
             return false;
+        }
+
+        // Правила сеанса: подписка главнее. Если она задала свои правила «мимо VPN» (routing
+        // direct в её конфиге) — работают только они, решает провайдер. Встроенный список —
+        // запасной: для подписок без правил (ссылки vless://, hysteria2:// их передать не могут)
+        // и для тех, чьи правила нам непонятны (только geosite:/regexp: — встроенный список
+        // и есть ближайшая замена geosite:category-ru).
+        public static BypassRules ForSession(string subscriptionRules, out bool fromSubscription)
+        {
+            var sub = Build(false, subscriptionRules);
+            fromSubscription = sub.Count > 0;
+            return fromSubscription ? sub : Build(true, null);
         }
 
         // Текущие правила туннеля (ставит VlessVpnPlugin при подключении); null — обход выключен.

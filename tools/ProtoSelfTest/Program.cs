@@ -101,6 +101,15 @@ namespace ProtoSelfTest
                   sub.Matches("music.yandex.by") && sub.Matches("exact.ru") && !sub.Matches("a.exact.ru")
                   && sub.Matches("mos.gov.ru") && sub.Matches("hd.kinopoisk.ru") && !sub.Matches("gosuslugi.ru") && sub.Count == 4);
 
+            bool fromSub;
+            var withSub = BypassRules.ForSession("keyword:ozon.ru\nkeyword:avito.ru", out fromSub);
+            bool a = fromSub && withSub.Matches("www.ozon.ru") && !withSub.Matches("gosuslugi.ru") && !withSub.Matches("cdn1.ozonusercontent.com");
+            var noRules = BypassRules.ForSession("", out fromSub);
+            bool b = !fromSub && noRules.Matches("gosuslugi.ru") && noRules.Matches("cdn1.ozonusercontent.com");
+            var geo = BypassRules.ForSession("geosite:category-ru\nregexp:.*\\.ru$", out fromSub);
+            bool c = !fromSub && geo.Matches("gosuslugi.ru");
+            Check("мимо VPN: правила подписки заменяют встроенный список; без правил (или только geosite) — встроенный", a && b && c);
+
             byte[] q = DnsWire.BuildQueryA(0x1234, "esia.gosuslugi.ru");
             Check("DNS: запрос A", Hex(q) == "123401000001000000000000" + "0465736961" + "09676f7375736c756769" + "027275" + "00" + "00010001");
 
