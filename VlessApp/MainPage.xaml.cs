@@ -3349,6 +3349,7 @@ namespace VlessApp
             {
                 var v = Windows.Storage.ApplicationData.Current.LocalSettings.Values;
                 PreferChaChaToggle.IsOn = (v["v_PreferChaCha"] as bool?) ?? false;
+                FragmentToggle.IsOn = (v["v_FragmentOnCellular"] as bool?) ?? true;
                 VerboseLogToggle.IsOn = (v["v_DebugLog"] as bool?) ?? false;
             }
             catch { }
@@ -3377,6 +3378,18 @@ namespace VlessApp
             try
             {
                 Windows.Storage.ApplicationData.Current.LocalSettings.Values["v_PreferChaCha"] = PreferChaChaToggle.IsOn;
+            }
+            catch { }
+        }
+
+        // Нарезка ClientHello в мобильной сети (VlessConnection.FragmentPlanFor). По умолчанию
+        // включена; туннель читает v_FragmentOnCellular один раз за процесс.
+        private void FragmentToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_initingSettings) return;
+            try
+            {
+                Windows.Storage.ApplicationData.Current.LocalSettings.Values["v_FragmentOnCellular"] = FragmentToggle.IsOn;
             }
             catch { }
         }

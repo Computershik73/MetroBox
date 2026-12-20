@@ -16,6 +16,7 @@
   <ItemGroup>
     <Compile Include="..\..\VlessVpnTask\ProtoCrypto.cs" Link="Shared\ProtoCrypto.cs" />
     <Compile Include="..\..\VlessVpnTask\ProtoCodecs.cs" Link="Shared\ProtoCodecs.cs" />
+    <Compile Include="..\..\VlessVpnTask\TlsFragment.cs" Link="Shared\TlsFragment.cs" />
   </ItemGroup>
 
 </Project>

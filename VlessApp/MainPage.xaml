@@ -443,6 +443,22 @@
                                 <ToggleSwitch x:Name="PreferChaChaToggle" Grid.Column="1" VerticalAlignment="Center"
                                               MinWidth="0" OnContent="" OffContent="" Toggled="PreferChaChaToggle_Toggled"/>
                             </Grid>
+
+                            <!-- Обход блокировок -->
+                            <TextBlock Text="Обход блокировок:" FontSize="14" FontWeight="Bold" Foreground="White" Margin="0,18,0,8"/>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,10,0" VerticalAlignment="Center">
+                                    <TextBlock Text="Дробить ClientHello в мобильной сети" Foreground="#E2E8F0" FontSize="14"/>
+                                    <TextBlock Text="Режет начало TLS-рукопожатия на мелкие кусочки, чтобы оператор не прочитал имя сервера и не заблокировал его. Действует только в мобильной сети и только для серверов с обычным TLS: REALITY маскируется под разрешённые сайты, и прятать их имя нельзя. Если подписка сама задаёт нарезку (пометка FRAG), она применяется всегда. Применяется при следующем подключении."
+                                               FontSize="12" Foreground="#9CA3AF" TextWrapping="Wrap" LineHeight="16" Margin="0,2,0,0"/>
+                                </StackPanel>
+                                <ToggleSwitch x:Name="FragmentToggle" Grid.Column="1" VerticalAlignment="Center"
+                                              MinWidth="0" OnContent="" OffContent="" Toggled="FragmentToggle_Toggled"/>
+                            </Grid>
                         </StackPanel>
                     </Border>
                 </ScrollViewer>

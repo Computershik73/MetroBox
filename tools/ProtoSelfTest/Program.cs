@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -27,10 +28,60 @@ namespace ProtoSelfTest
             TestVmessServerChunkVector();
             TestVmessRoundTrip(fixedRandom: true);
             for (int i = 0; i < 20; i++) TestVmessRoundTrip(fixedRandom: false);
+            TestTlsFragment();
 
             Console.WriteLine();
             Console.WriteLine("ИТОГ: прошло " + _pass + ", упало " + _fail + ".");
             return _fail == 0 ? 0 : 1;
+        }
+
+        // ---------- нарезка ClientHello (порт FragmentWriter из xray) ----------
+
+        private static void TestTlsFragment()
+        {
+            var rnd = new Random(42);
+            var body = new byte[517]; rnd.NextBytes(body);
+            var record = new byte[5 + body.Length];
+            record[0] = 22; record[1] = 3; record[2] = 1; record[3] = (byte)(body.Length >> 8); record[4] = (byte)body.Length;
+            Buffer.BlockCopy(body, 0, record, 5, body.Length);
+
+            var one = TlsFragmentPlan.Parse("tlshello", "10-20", "0", "тест");
+            var chunks = one.Split(record);
+            bool okRecords = chunks.Count == 1;
+            var payload = new List<byte>(); int recs = 0; bool lens = true;
+            byte[] all = chunks[0];
+            for (int p = 0; p < all.Length;)
+            {
+                okRecords &= all[p] == 22 && all[p + 1] == 3 && all[p + 2] == 1;
+                int l = (all[p + 3] << 8) | all[p + 4];
+                bool last = p + 5 + l == all.Length;
+                lens &= l >= 1 && (l >= 10 && l < 20 || last);
+                for (int i = 0; i < l; i++) payload.Add(all[p + 5 + i]);
+                p += 5 + l; recs++;
+            }
+            Check("нарезка tlshello 10-20, interval 0: одна отправка, записи 10–19 б, сообщение цело (" + recs + " записей)",
+                  okRecords && lens && recs > 25 && Hex(payload.ToArray()) == Hex(body));
+
+            var spaced = TlsFragmentPlan.Parse("tlshello", "30", "5-10", "тест").Split(record);
+            bool sep = spaced.Count == (body.Length + 29) / 30;
+            var back = new List<byte>();
+            foreach (var c in spaced) { sep &= c[0] == 22 && ((c[3] << 8) | c[4]) == c.Length - 5; for (int i = 5; i < c.Length; i++) back.Add(c[i]); }
+            Check("нарезка tlshello с паузой: по отправке на запись (" + spaced.Count + ")", sep && Hex(back.ToArray()) == Hex(body));
+
+            var tail = new byte[record.Length + 7]; Buffer.BlockCopy(record, 0, tail, 0, record.Length);
+            var withTail = one.Split(tail);
+            Check("нарезка: байты после записи уходят следом без изменений", withTail.Count == 2 && withTail[1].Length == 7);
+
+            var raw = TlsFragmentPlan.Parse("1-3", "10-20", "1", "тест").Split(record);
+            var rawBack = new List<byte>(); bool rawLens = true;
+            for (int i = 0; i < raw.Count; i++) { rawLens &= raw[i].Length >= 10 && raw[i].Length < 20 || i == raw.Count - 1; rawBack.AddRange(raw[i]); }
+            Check("нарезка packets 1-3: сырые куски 10–19 б, поток цел", rawLens && raw.Count > 25 && Hex(rawBack.ToArray()) == Hex(record));
+
+            Check("нарезка: packets 2-5 не трогает ClientHello, мусор отвергается",
+                  TlsFragmentPlan.Parse("2-5", "10-20", "0", "") == null && TlsFragmentPlan.Parse("tlshello", "x", "0", "") == null
+                  && TlsFragmentPlan.Parse("tlshello", "0", "0", "") == null);
+            var notTls = new byte[] { 0x17, 3, 3, 0, 2, 1, 2 };
+            Check("нарезка: не-handshake запись уходит как есть", one.Split(notTls).Count == 1 && one.Split(notTls)[0].Length == 7);
         }
 
         // ---------- мост к .NET вместо WinRT ----------

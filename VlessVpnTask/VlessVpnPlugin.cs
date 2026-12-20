@@ -76,6 +76,11 @@ namespace VlessVpnTask
         // "mlkem768x25519plus.…" — рукопожатие ML-KEM-768 + X25519 и записи под AEAD (VlessEncryption.cs).
         public string Encryption { get; set; } = "";
 
+        // Нарезка TLS ClientHello из подписки (xray freedom.fragment): packets, length, interval.
+        public string FragmentPackets { get; set; } = "";
+        public string FragmentLength { get; set; } = "";
+        public string FragmentInterval { get; set; } = "";
+
         // Shadowsocks / Outline; Password — ещё и пароль Trojan
         public string Method { get; set; } = "";     // шифр AEAD
         public string Password { get; set; } = "";
@@ -647,6 +652,9 @@ namespace VlessVpnTask
                     Protocol = (localSettings.Values["v_Protocol"] as string) ?? "",
                     ObfsPassword = (localSettings.Values["v_ObfsPassword"] as string) ?? "",
                     Encryption = (localSettings.Values["v_VlessEncryption"] as string) ?? "",
+                    FragmentPackets = (localSettings.Values["v_FragPackets"] as string) ?? "",
+                    FragmentLength = (localSettings.Values["v_FragLength"] as string) ?? "",
+                    FragmentInterval = (localSettings.Values["v_FragInterval"] as string) ?? "",
                     ChainExitHost = (localSettings.Values["v_ChainExitHost"] as string) ?? "",
                     ChainExitPort = localSettings.Values["v_ChainExitPort"] is int
                         ? (int)localSettings.Values["v_ChainExitPort"] : 0,
@@ -2260,6 +2268,12 @@ namespace VlessVpnTask
 
         // Почему GetPhysicalIpHostName выбрал этот адрес — для журнала при подключении и смене сети.
         internal static string LastPickNote { get; private set; } = "";
+
+        // Туннель сейчас привязан к сотовой сети (для нарезки ClientHello «в мобильной сети»).
+        internal static bool PhysicalIsCellular
+        {
+            get { var a = PhysicalAdapter; return a != null && IsWwan(a.IanaInterfaceType); }
+        }
 
         // IANA ifType: 243 — WWAN (GSM/LTE), 244 — WWAN (CDMA).
         private static bool IsWwan(uint ifType) { return ifType == 243 || ifType == 244; }

@@ -32,6 +32,12 @@ namespace VlessApp
         // VLESS: параметр encryption ссылки. Пусто — "none"; "mlkem768x25519plus.…" —
         // шифрование VLESS (xray 25.8+), без поддержки которого такие серверы рвут каждый запрос.
         [DataMember] public string Encryption { get; set; } = "";
+        // Нарезка TLS ClientHello из подписки (xray: sockopt.dialerProxy → freedom с fragment):
+        // packets ("tlshello" или "1-3"), length ("10-20"), interval ("0" или "10-20").
+        // Пусто — провайдер нарезку не задал.
+        [DataMember] public string FragmentPackets { get; set; } = "";
+        [DataMember] public string FragmentLength { get; set; } = "";
+        [DataMember] public string FragmentInterval { get; set; } = "";
         [DataMember] public string Security { get; set; } = "reality";
         [DataMember] public string Flow { get; set; }
         [DataMember] public string Sni { get; set; }
@@ -263,7 +269,8 @@ namespace VlessApp
                     ? $"SHADOWSOCKS / {Up(Method)}"
                 : IsHysteria2
                     ? "HYSTERIA2 / QUIC" + (string.IsNullOrEmpty(ObfsPassword) ? "" : " / SALAMANDER")
-                    : $"{(IsTrojan ? "TROJAN" : IsVmess ? "VMESS" : HasVlessEncryption ? "VLESS+ML-KEM" : "VLESS")} / {Up(Type)} / {Up(Security)}";
+                    : $"{(IsTrojan ? "TROJAN" : IsVmess ? "VMESS" : HasVlessEncryption ? "VLESS+ML-KEM" : "VLESS")} / {Up(Type)} / {Up(Security)}"
+                      + (string.IsNullOrEmpty(FragmentPackets) ? "" : " / FRAG");
 
         [IgnoreDataMember]
         public string DetailsText => $"{Address}:{Port}";
@@ -444,6 +451,9 @@ namespace VlessApp
                 if (!string.IsNullOrEmpty(p.Flow)) sb.Append(" flow=").Append(p.Flow);
                 if (!string.IsNullOrEmpty(p.Encryption))
                     sb.Append(" encryption=").Append(VlessVpnTask.VlessEncryptionInfo.Describe(p.Encryption));
+                if (!string.IsNullOrEmpty(p.FragmentPackets))
+                    sb.Append(" fragment=").Append(p.FragmentPackets).Append(',').Append(p.FragmentLength)
+                      .Append(',').Append(p.FragmentInterval);
                 if (!string.IsNullOrEmpty(p.Sni)) sb.Append(" sni=").Append(p.Sni);
                 if (!string.IsNullOrEmpty(p.Host)) sb.Append(" host=").Append(p.Host);
                 if (!string.IsNullOrEmpty(p.Path)) sb.Append(" path=").Append(p.Path);
@@ -587,6 +597,47 @@ namespace VlessApp
                 AppLog.W("  vless://-ссылка не разобралась: " + ex.Message);
                 return null;
             }
+        }
+
+        // sockopt.dialerProxy → freedom с settings.fragment: провайдер просит резать
+        // TLS ClientHello на мелкие записи (обход DPI по SNI). Другой прокси в dialerProxy —
+        // это цепочка, её здесь не трогаем.
+        private static void ApplyDialerFragment(VlessProfile p, JsonObject outObj, Dictionary<string, JsonObject> byTag)
+        {
+            if (p == null || p.IsSeparator || p.IsHysteria2) return;
+            string via = GetJsonString(GetJsonObject(GetJsonObject(outObj, "streamSettings"), "sockopt"), "dialerProxy");
+            JsonObject dialer;
+            if (via.Length == 0 || !byTag.TryGetValue(via, out dialer)) return;
+            string proto = GetJsonString(dialer, "protocol");
+            if (!string.Equals(proto, "freedom", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(proto, "direct", StringComparison.OrdinalIgnoreCase)) return;
+            var frag = GetJsonObject(GetJsonObject(dialer, "settings"), "fragment");
+            if (frag == null) return;
+            p.FragmentPackets = GetJsonText(frag, "packets").Trim();
+            p.FragmentLength = GetJsonText(frag, "length").Trim();
+            p.FragmentInterval = GetJsonText(frag, "interval").Trim();
+            if (p.FragmentPackets.Length == 0) p.FragmentPackets = "tlshello";
+            AppLog.W($"    нарезка ClientHello из подписки: packets={p.FragmentPackets}, length={p.FragmentLength}, interval={p.FragmentInterval}");
+        }
+
+        // Конфиг с балансировщиком даёт несколько серверов под одним именем («🇩🇪 Германия»
+        // ×3, «Автовыбор Wi-Fi» ×19) — в списке их было не различить. Дописываем точку
+        // входа: хост, а если хост повторяется — хост:порт.
+        private static void NameBalancerEntries(List<VlessProfile> list, int start, string remarks)
+        {
+            var entries = new List<VlessProfile>();
+            for (int i = start; i < list.Count; i++)
+                if (!list[i].IsSeparator) entries.Add(list[i]);
+            if (entries.Count < 2) return;
+            foreach (var p in entries)
+            {
+                string host = p.Address ?? "";
+                bool hostRepeats = false;
+                foreach (var q in entries)
+                    if (!ReferenceEquals(p, q) && string.Equals(q.Address, host, StringComparison.OrdinalIgnoreCase)) hostRepeats = true;
+                p.Name = remarks + " · " + (hostRepeats ? host + ":" + p.Port : host);
+            }
+            AppLog.W($"    «{remarks}»: {entries.Count} точек входа (балансировщик) — имена дополнены адресом");
         }
 
         // Сколько в списке настоящих серверов — без разделителей.
@@ -1909,12 +1960,24 @@ namespace VlessApp
                                 var outbounds = GetJsonArray(obj, "outbounds");
                                 if (outbounds != null)
                                 {
+                                    // Выходы конфига по тегам: sockopt.dialerProxy ссылается на них
+                                    // (у FurkVPN — на freedom «fragment», нарезающий ClientHello).
+                                    var byTag = new Dictionary<string, JsonObject>(StringComparer.Ordinal);
+                                    foreach (var tv in outbounds)
+                                        if (tv.ValueType == JsonValueType.Object)
+                                        {
+                                            string tag = GetJsonString(tv.GetObject(), "tag");
+                                            if (tag.Length > 0 && !byTag.ContainsKey(tag)) byTag[tag] = tv.GetObject();
+                                        }
+                                    int configStart = list.Count;
+
                                     foreach (var outVal in outbounds)
                                     {
                                         if (outVal.ValueType == JsonValueType.Object)
                                         {
                                             var outObj = outVal.GetObject();
                                             string proto = GetJsonString(outObj, "protocol");
+                                            int before = list.Count;
 
                                             if (string.Equals(proto, "vless", StringComparison.OrdinalIgnoreCase))
                                             {
@@ -1960,8 +2023,11 @@ namespace VlessApp
                                                 string whyJson = WhyUnsupportedScheme(proto);
                                                 Skip(proto, whyJson ?? "протокол outbound не поддерживается");
                                             }
+                                            if (list.Count > before) ApplyDialerFragment(list[list.Count - 1], outObj, byTag);
                                         }
                                     }
+
+                                    NameBalancerEntries(list, configStart, remarks);
                                 }
                             }
                         }

@@ -439,6 +439,29 @@ namespace VlessVpnTask
             try
             {
                 _lastClientHello = record;
+                var frag = FragmentPlanFor(_cfg, PlainTls);
+                if (frag != null)
+                {
+                    var chunks = frag.Split(record);
+                    if (!_fragLogged)
+                    {
+                        _fragLogged = true;
+                        FileLog.Important($"[FRAG] ClientHello режу: {frag.Describe()} ({frag.Reason}); " +
+                                          $"{record.Length} б → {chunks.Count} отправк(и).");
+                    }
+                    for (int i = 0; i < chunks.Count; i++)
+                    {
+                        _writer.WriteBytes(chunks[i]);
+                        await _writer.StoreAsync();
+                        if (i < chunks.Count - 1)
+                        {
+                            int d = frag.NextDelayMs();
+                            if (d > 0) await Task.Delay(d);
+                        }
+                    }
+                }
+                else
+                {
                 _writer.WriteBytes(record);
                 uint stored = await _writer.StoreAsync();
                 // Сервер изредка отвечает на ClientHello фатальным decode_error, хотя
@@ -448,6 +471,7 @@ namespace VlessVpnTask
                 if (stored != (uint)record.Length)
                     FileLog.Important($"[REALITY TLS 1.3] ВНИМАНИЕ: ClientHello записан не полностью — " +
                                       $"{stored} из {record.Length} б.");
+                }
                 FileLog.W("[REALITY TLS 1.3] ClientHello отправлен.");
             }
             catch (Exception ex)
@@ -688,6 +712,36 @@ namespace VlessVpnTask
         // процесс (как FileLog.Verbose): приложение пишет v_PreferChaCha, туннель читает.
         // Смена применяется при следующем подключении (новый процесс туннеля).
         private static bool? _preferChaCha;
+        private static bool _fragLogged;
+        private static bool? _fragOnCellular;
+
+        // Нарезка ClientHello. Подписка (dialerProxy → fragment) — всегда: так задумал провайдер.
+        // Переключатель «Дробить ClientHello в мобильной сети» (v_FragmentOnCellular, по
+        // умолчанию включён) — только обычный TLS и только на сотовом интерфейсе: у REALITY
+        // SNI — чужой разрешённый сайт (белые списки операторов), и прятать его вредно.
+        internal static TlsFragmentPlan FragmentPlanFor(VlessConfig cfg, bool plainTls)
+        {
+            if (cfg != null && !string.IsNullOrEmpty(cfg.FragmentPackets))
+                return TlsFragmentPlan.Parse(cfg.FragmentPackets, cfg.FragmentLength, cfg.FragmentInterval, "так задано в подписке");
+            if (plainTls && FragmentOnCellular() && VlessVpnPlugin.PhysicalIsCellular)
+                return TlsFragmentPlan.Parse("tlshello", "10-20", "0", "мобильная сеть");
+            return null;
+        }
+
+        private static bool FragmentOnCellular()
+        {
+            if (_fragOnCellular.HasValue) return _fragOnCellular.Value;
+            bool v = true;
+            try
+            {
+                var s = Windows.Storage.ApplicationData.Current.LocalSettings.Values;
+                if (s.TryGetValue("v_FragmentOnCellular", out object o) && o is bool b) v = b;
+            }
+            catch { }
+            _fragOnCellular = v;
+            return v;
+        }
+
         internal static bool PreferChaChaInReality()
         {
             if (_preferChaCha.HasValue) return _preferChaCha.Value;
