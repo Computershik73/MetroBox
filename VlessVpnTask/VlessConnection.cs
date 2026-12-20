@@ -711,9 +711,10 @@ namespace VlessVpnTask
         // серверы с minClientVer нас молча отфутболивали.
         // Держим версию не ниже актуального ядра Xray. Верхнюю границу (maxClientVer)
         // операторы почти никогда не задают, так что риск завысить минимален.
+        // 26.10.31 — xray-ядро в Happ 4.8.17 (декабрь 2026).
         private const byte RealityVerX = 26;
-        private const byte RealityVerY = 3;
-        private const byte RealityVerZ = 27;
+        private const byte RealityVerY = 10;
+        private const byte RealityVerZ = 31;
 
         // Соединений за сеанс десятки, поэтому параметры auth пишем один раз за процесс:
         // по ним видно, совпадают ли pbk/sid со ссылкой и не уехали ли часы устройства

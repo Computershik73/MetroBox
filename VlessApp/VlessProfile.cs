@@ -681,6 +681,9 @@ namespace VlessApp
             return n > 0 ? " (+ разделителей: " + n + ")" : "";
         }
 
+        // Версия Happ, которой MetroBox представляется серверу подписки (User-Agent, X-App-Version).
+        internal const string HappVersion = "4.8.17";
+
         private static string NoneToEmpty(string enc)
         {
             enc = (enc ?? "").Trim();
@@ -1457,7 +1460,10 @@ namespace VlessApp
                         string hwid = localSettings.Values["v_DeviceHwid"] as string;
 
                         client.DefaultRequestHeaders.UserAgent.Clear();
-                        client.DefaultRequestHeaders.UserAgent.TryParseAdd("Happ/3.13.0");
+                        // Представляемся актуальным Happ: панели (Remnawave, Marzban…) выбирают формат
+                        // ответа по User-Agent, а устаревший клиент получает урезанную подписку.
+                        // Номер — как у Happ 4.8.17 (декабрь 2026); обновлять вместе с HappVersion.
+                        client.DefaultRequestHeaders.UserAgent.TryParseAdd("Happ/" + HappVersion);
 
                         if (client.DefaultRequestHeaders.Contains("X-Hwid")) client.DefaultRequestHeaders.Remove("X-Hwid");
                         client.DefaultRequestHeaders.Add("X-Hwid", hwid);
@@ -1472,7 +1478,7 @@ namespace VlessApp
                         client.DefaultRequestHeaders.Add("X-Device-Model", "Samsung Galaxy S24");
 
                         if (client.DefaultRequestHeaders.Contains("X-App-Version")) client.DefaultRequestHeaders.Remove("X-App-Version");
-                        client.DefaultRequestHeaders.Add("X-App-Version", "3.13.0");
+                        client.DefaultRequestHeaders.Add("X-App-Version", HappVersion);
 
                         Debug.WriteLine($"[NETWORK] Отправляем запрос к: {input}");
                         var response = await client.GetAsync(input);
