@@ -209,6 +209,61 @@ namespace VlessApp
             Application.Current.LeavingBackground += (s, e) => EndDialSession("приложение снова на экране");
 
             Loaded += MainPage_Loaded;
+            ProfilesList.Loaded += (s, e) => HookListScroll();
+        }
+
+        // ---- Сворачивающаяся сфера подключения ----
+        // Шапка привязана к положению прокрутки, а не к таймеру: первые SphereRange пикселей
+        // прокрутки вниз сжимают строку со сферой, дальше список едет как обычно. Пересчёт
+        // идёт только на этом отрезке, поэтому раскладка списка на слабых Lumia не дёргается
+        // всю прокрутку. Если список короткий, сжатие ограничено: иначе, освободив место,
+        // он перестал бы прокручиваться, шапка развернулась бы обратно — и так по кругу.
+        private const double SphereFull = 240, SphereMin = 86, SphereMinScale = 0.55;
+        private const double SphereRange = SphereFull - SphereMin;
+        private ScrollViewer _listScroller;
+        private double _sphereT = -1;
+
+        private void HookListScroll()
+        {
+            if (_listScroller != null) return;
+            _listScroller = FindDescendant<ScrollViewer>(ProfilesList);
+            if (_listScroller == null) return;
+            _listScroller.ViewChanged += (s, e) => UpdateSphereCollapse();
+            _listScroller.SizeChanged += (s, e) => UpdateSphereCollapse();
+        }
+
+        private void UpdateSphereCollapse()
+        {
+            var sv = _listScroller;
+            if (sv == null) return;
+            double shrunk = SphereFull - SphereZone.Height;               // насколько шапка уже сжата
+            double spare = sv.ExtentHeight - (sv.ViewportHeight - shrunk); // запас прокрутки при полной шапке
+            double tMax = Math.Max(0, Math.Min(1, spare / (2 * SphereRange)));
+            double t = Math.Max(0, Math.Min(tMax, sv.VerticalOffset / SphereRange));
+            if (Math.Abs(t - _sphereT) < 0.004) return;
+            _sphereT = t;
+
+            SphereZone.Height = SphereFull - SphereRange * t;
+            double pad = 10 - 6 * t;
+            SphereZone.Margin = new Thickness(0, pad, 0, pad);
+            SphereScale.ScaleX = SphereScale.ScaleY = 1 - (1 - SphereMinScale) * t;
+            RingsHost.Opacity = 1 - t;
+            BtnLabels.Opacity = Math.Max(0, 1 - t * 1.6);
+            // Подписи гаснут, но место держат — значок съезжает к центру круга.
+            PowerIconShift.Y = t * (BtnLabels.ActualHeight + 8) / 2;
+        }
+
+        private static T FindDescendant<T>(DependencyObject root) where T : DependencyObject
+        {
+            int n = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < n; i++)
+            {
+                var c = VisualTreeHelper.GetChild(root, i);
+                if (c is T hit) return hit;
+                var deeper = FindDescendant<T>(c);
+                if (deeper != null) return deeper;
+            }
+            return null;
         }
 
         private async void AutoUpdateTimer_Tick(object sender, object e)

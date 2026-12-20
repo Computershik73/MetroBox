@@ -119,18 +119,35 @@
                 </Button>
             </Grid>
 
-            <!-- ОБЪЕМНАЯ СФЕРА ПОДКЛЮЧЕНИЯ С НЕОНОВЫМИ КОЛЬЦАМИ -->
-            <Grid Grid.Row="1" Height="240" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,10,0,10">
-                <Border x:Name="GlowRing1" Width="220" Height="220" CornerRadius="110" BorderThickness="1" BorderBrush="#2563EB" Opacity="0.1"/>
-                <Border x:Name="GlowRing2" Width="190" Height="190" CornerRadius="95" BorderThickness="1.5" BorderBrush="#2563EB" Opacity="0.25"/>
+            <!-- ОБЪЕМНАЯ СФЕРА ПОДКЛЮЧЕНИЯ С НЕОНОВЫМИ КОЛЬЦАМИ.
+                 Сворачивается при прокрутке списка (UpdateSphereCollapse): строка сжимается,
+                 кнопка уменьшается, кольца и подписи гаснут — место достаётся списку.
+                 Прозрачность колец и видимость таймера код меняет сам, поэтому затухание
+                 висит на обёртках RingsHost и BtnLabels, а не на них. -->
+            <Grid x:Name="SphereZone" Grid.Row="1" Height="240" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,10,0,10">
+                <Grid x:Name="SphereScaleHost" RenderTransformOrigin="0.5,0.5">
+                    <Grid.RenderTransform>
+                        <ScaleTransform x:Name="SphereScale"/>
+                    </Grid.RenderTransform>
+                    <Grid x:Name="RingsHost">
+                        <Border x:Name="GlowRing1" Width="220" Height="220" CornerRadius="110" BorderThickness="1" BorderBrush="#2563EB" Opacity="0.1"/>
+                        <Border x:Name="GlowRing2" Width="190" Height="190" CornerRadius="95" BorderThickness="1.5" BorderBrush="#2563EB" Opacity="0.25"/>
+                    </Grid>
 
-                <Button x:Name="ConnectBtn" Click="ConnectBtn_Click" Width="150" Height="150" Style="{StaticResource ConnectButtonStyle}" Background="{StaticResource ButtonGlowDisconnected}" BorderBrush="#2563EB" BorderThickness="3">
-                    <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-                        <FontIcon x:Name="PowerIcon" Glyph="&#xE7E8;" FontFamily="Segoe MDL2 Assets" FontSize="36" Foreground="White" Margin="0,0,0,8"/>
-                        <TextBlock x:Name="ConnectBtnText" Text="ПОДКЛЮЧИТЬ" FontSize="11" FontWeight="Bold" Foreground="#9CA3AF" HorizontalAlignment="Center"/>
-                        <TextBlock x:Name="TimeText" Text="00:00:00" FontSize="12" FontWeight="SemiBold" Foreground="#2563EB" HorizontalAlignment="Center" Margin="0,4,0,0" Visibility="Collapsed"/>
-                    </StackPanel>
-                </Button>
+                    <Button x:Name="ConnectBtn" Click="ConnectBtn_Click" Width="150" Height="150" Style="{StaticResource ConnectButtonStyle}" Background="{StaticResource ButtonGlowDisconnected}" BorderBrush="#2563EB" BorderThickness="3">
+                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                            <FontIcon x:Name="PowerIcon" Glyph="&#xE7E8;" FontFamily="Segoe MDL2 Assets" FontSize="36" Foreground="White" Margin="0,0,0,8">
+                                <FontIcon.RenderTransform>
+                                    <TranslateTransform x:Name="PowerIconShift"/>
+                                </FontIcon.RenderTransform>
+                            </FontIcon>
+                            <StackPanel x:Name="BtnLabels">
+                                <TextBlock x:Name="ConnectBtnText" Text="ПОДКЛЮЧИТЬ" FontSize="11" FontWeight="Bold" Foreground="#9CA3AF" HorizontalAlignment="Center"/>
+                                <TextBlock x:Name="TimeText" Text="00:00:00" FontSize="12" FontWeight="SemiBold" Foreground="#2563EB" HorizontalAlignment="Center" Margin="0,4,0,0" Visibility="Collapsed"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </Button>
+                </Grid>
             </Grid>
 
             <!-- ВСПОМОГАТЕЛЬНЫЕ ПОДПИСИ -->
@@ -373,7 +390,7 @@
                         <StackPanel>
                             <!-- Название приложения (MetroBox) -->
                             <TextBlock Text="MetroBox" FontSize="28" FontWeight="Bold" Foreground="#3B82F6" HorizontalAlignment="Center"/>
-                            <TextBlock Text="Версия 1.5.1.3" FontSize="12" Foreground="#6B7280" HorizontalAlignment="Center" Margin="0,4,0,20"/>
+                            <TextBlock Text="Версия 1.5.1.4" FontSize="12" Foreground="#6B7280" HorizontalAlignment="Center" Margin="0,4,0,20"/>
 
                             <!-- Описание -->
                             <TextBlock Text="Современный клиент VLESS VPN для устройств под управлением Windows 10 Mobile." 
