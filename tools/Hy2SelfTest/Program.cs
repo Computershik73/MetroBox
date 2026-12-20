@@ -74,6 +74,11 @@ namespace Hy2SelfTest
             Check("BLAKE2b-512('abc') RFC 7693", Hex(Blake2b.Hash(A("abc"), 64)) ==
                   "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923");
 
+            // BLAKE2b-256 — им Salamander считает маску (hysteria: blake2b.Sum256(psk || salt)).
+            // Эталоны из Python hashlib.blake2b(digest_size=32).
+            Check("BLAKE2b-256('abc') = hashlib", Hex(Blake2b.Hash(A("abc"), 32)) == "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319");
+            Check("Salamander: маска = BLAKE2b-256(psk||salt)", Hex(Blake2b.Hash(H("6f62667300010203040506" + "07"), 32)) == "171a7167fadefd6203a794b402688ef32730fe983a2641261649890ca71be2db");
+
             // RFC 9001 прил. A.1: ключи Initial из DCID 8394c8f03e515708.
             byte[] cs, ss;
             QuicKeys.InitialSecrets(H("8394c8f03e515708"), out cs, out ss);
