@@ -57,6 +57,7 @@ namespace VlessVpnTask
         public readonly List<byte> DnsBuffer = new List<byte>();
         public DateTime DnsStartTime;
         public string DnsQueryDomain;
+        public bool Bypass;                    // домен из списка «мимо VPN» — TCP напрямую через физ. интерфейс
 
         // HTTP(S)-прокси режим (для AppContainer-приложений в обход WFP-изоляции TUN).
         public bool IsProxy = false;           // соединение пришло на адрес прокси
@@ -558,6 +559,8 @@ public void SignalStop()
                 else if (!isIpv6 && FakeDns.TryResolve(dstIpBytes, out byte[] realIp, out string fakeDomain))
                 {
                     c.DnsQueryDomain = fakeDomain;  // используется в SendMuxDataAsync для addrType=0x02
+                    var bypass = BypassRules.Current;
+                    if (bypass != null && bypass.Matches(fakeDomain)) c.Bypass = true;
                     FileLog.W($"[FAKE DNS HIT] SYN to fake {dstIpBytes[0]}.{dstIpBytes[1]}.{dstIpBytes[2]}.{dstIpBytes[3]}:{dstPort} -> {fakeDomain} (real {realIp[0]}.{realIp[1]}.{realIp[2]}.{realIp[3]})");
                 }
 
@@ -672,7 +675,7 @@ public void SignalStop()
             {
                 while (c.SendQueue.TryDequeue(out byte[] payload))
                 {
-                    if (DirectMode) await SendDirectDataAsync(c, payload);
+                    if (DirectMode || c.Bypass) await SendDirectDataAsync(c, payload);
                     else await SendMuxDataAsync(c, payload);
                 }
 
@@ -684,7 +687,7 @@ public void SignalStop()
 
                 if (sendFin)
                 {
-                    if (DirectMode)
+                    if (DirectMode || c.Bypass)
                     {
                         // Локальный FIN означает только «клиент больше ничего не пришлёт»,
                         // а не «соединение закрыто»: ответ сервера может быть ещё в пути.
@@ -744,6 +747,24 @@ public void SignalStop()
             }
 
             ushort port = c.IsProxy ? c.ProxyTargetPort : c.DstPort;
+
+            // Мимо VPN: обычный TCP к настоящему адресу домена, без сервера и шифрования.
+            if (c.Bypass)
+            {
+                var bc = new BypassConn();
+                bc.ConfigureDirectDomain(c.DnsQueryDomain, port);
+                if (!await bc.StartAsync())
+                {
+                    try { bc.Close(); } catch { }
+                    ReleaseDirectSlot(c);
+                    CloseConnLocal(c);
+                    return;
+                }
+                c.DirectConn = bc;
+                _ = Task.Run(() => DirectReadLoopAsync(c, bc));
+                return;
+            }
+
             bool useDomain = !c.IsIpv6
                              && !string.IsNullOrEmpty(c.DnsQueryDomain)
                              && (FakeDns.IsFakeIp(c.DstIp) || c.IsProxy);

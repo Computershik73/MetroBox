@@ -81,6 +81,10 @@ namespace VlessVpnTask
         public string FragmentLength { get; set; } = "";
         public string FragmentInterval { get; set; } = "";
 
+        // Правила «мимо VPN» из подписки (routing direct), по одному в строке; встроенный
+        // список российских сервисов добавляется в BypassRules.Build.
+        public string BypassDomains { get; set; } = "";
+
         // Shadowsocks / Outline; Password — ещё и пароль Trojan
         public string Method { get; set; } = "";     // шифр AEAD
         public string Password { get; set; } = "";
@@ -655,6 +659,7 @@ namespace VlessVpnTask
                     FragmentPackets = (localSettings.Values["v_FragPackets"] as string) ?? "",
                     FragmentLength = (localSettings.Values["v_FragLength"] as string) ?? "",
                     FragmentInterval = (localSettings.Values["v_FragInterval"] as string) ?? "",
+                    BypassDomains = (localSettings.Values["v_BypassDomains"] as string) ?? "",
                     ChainExitHost = (localSettings.Values["v_ChainExitHost"] as string) ?? "",
                     ChainExitPort = localSettings.Values["v_ChainExitPort"] is int
                         ? (int)localSettings.Values["v_ChainExitPort"] : 0,
@@ -767,6 +772,15 @@ namespace VlessVpnTask
 
                 FileLog.Important($"[VPN PLUGIN] Протокол: {_config.ProtocolLabel}. Выбран режим: " +
                                   $"{(direct ? "DIRECT (shadowsocks/trojan/vmess/xhttp/grpc/ws/vision без mux)" : "MUX")}");
+
+                // Российские сервисы, не пускающие иностранные IP, — мимо VPN (NatEngine → BypassConn).
+                bool bypassOn = true;
+                try { if (localSettings.Values["v_BypassEnabled"] is bool bb) bypassOn = bb; } catch { }
+                BypassRules.Current = bypassOn ? BypassRules.Build(true, _config.BypassDomains) : null;
+                FileLog.Important(bypassOn
+                    ? $"[BYPASS] Мимо VPN: {BypassRules.Current.Count} правил (встроенный список российских сервисов"
+                      + (string.IsNullOrEmpty(_config.BypassDomains) ? "" : " + правила подписки") + ")."
+                    : "[BYPASS] Выключено: весь трафик идёт через VPN.");
 
                 _natEngine = new NatEngine();
                 _natEngine.Channel = _channel;

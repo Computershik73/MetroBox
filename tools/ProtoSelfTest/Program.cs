@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
@@ -29,6 +30,7 @@ namespace ProtoSelfTest
             TestVmessRoundTrip(fixedRandom: true);
             for (int i = 0; i < 20; i++) TestVmessRoundTrip(fixedRandom: false);
             TestTlsFragment();
+            TestBypass();
 
             Console.WriteLine();
             Console.WriteLine("ИТОГ: прошло " + _pass + ", упало " + _fail + ".");
@@ -82,6 +84,53 @@ namespace ProtoSelfTest
                   && TlsFragmentPlan.Parse("tlshello", "0", "0", "") == null);
             var notTls = new byte[] { 0x17, 3, 3, 0, 2, 1, 2 };
             Check("нарезка: не-handshake запись уходит как есть", one.Split(notTls).Count == 1 && one.Split(notTls)[0].Length == 7);
+        }
+
+        // ---------- мимо VPN: правила и DNS ----------
+
+        private static void TestBypass()
+        {
+            var def = BypassRules.Build(true, null);
+            string[] yes = { "gosuslugi.ru", "esia.gosuslugi.ru", "lk.nalog.ru", "www.kinopoisk.ru", "zakupki.gov.ru", "online.sberbank.ru", "WWW.OZON.RU." };
+            string[] no = { "notgosuslugi.ru", "gov.ru.example.com", "google.com", "youtube.com", "telegram.org", "" };
+            Check("мимо VPN: встроенный список — свои домены и поддомены да, похожие и чужие нет",
+                  yes.All(def.Matches) && !no.Any(def.Matches));
+
+            var sub = BypassRules.Build(false, "keyword:yandex\nfull:exact.ru\ndomain:gov.ru\nkinopoisk\ngeosite:category-ru\nregexp:.*");
+            Check("мимо VPN: правила подписки keyword/full/domain/голая строка, geosite и regexp пропущены",
+                  sub.Matches("music.yandex.by") && sub.Matches("exact.ru") && !sub.Matches("a.exact.ru")
+                  && sub.Matches("mos.gov.ru") && sub.Matches("hd.kinopoisk.ru") && !sub.Matches("gosuslugi.ru") && sub.Count == 4);
+
+            byte[] q = DnsWire.BuildQueryA(0x1234, "esia.gosuslugi.ru");
+            Check("DNS: запрос A", Hex(q) == "123401000001000000000000" + "0465736961" + "09676f7375736c756769" + "027275" + "00" + "00010001");
+
+            // Ответ: CNAME → A, A; имена через указатели сжатия.
+            var r = new List<byte>(q); r[2] = 0x81; r[3] = 0x80; r[7] = 3;
+            r.AddRange(H("c00c" + "0005" + "0001" + "0000012c" + "0006" + "03616263c011"));
+            r.AddRange(H("c02f" + "0001" + "0001" + "00000e10" + "0004" + "c0a80001"));
+            r.AddRange(H("c02f" + "0001" + "0001" + "0000003c" + "0004" + "0a000002"));
+            var ips = DnsWire.ParseA(r.ToArray(), 0x1234, out int ttl, out int rcode);
+            Check("DNS: CNAME пропущен, два A, наименьший TTL", ips != null && ips.Count == 2 && ips[0][0] == 192 && ips[1][0] == 10 && ttl == 60 && rcode == 0);
+            Check("DNS: чужой id отвергнут", DnsWire.ParseA(r.ToArray(), 0x4321, out ttl, out rcode) == null);
+            var nx = new List<byte>(q); nx[2] = 0x81; nx[3] = 0x83;
+            var none = DnsWire.ParseA(nx.ToArray(), 0x1234, out ttl, out rcode);
+            Check("DNS: NXDOMAIN — пусто и rcode 3", none != null && none.Count == 0 && rcode == 3);
+
+            try
+            {
+                using (var u = new System.Net.Sockets.UdpClient())
+                {
+                    u.Client.ReceiveTimeout = 4000;
+                    var ep = new System.Net.IPEndPoint(System.Net.IPAddress.Parse("77.88.8.8"), 53);
+                    var lq = DnsWire.BuildQueryA(0x0bad, "gosuslugi.ru");
+                    u.Send(lq, lq.Length, ep);
+                    var resp = u.Receive(ref ep);
+                    var live = DnsWire.ParseA(resp, 0x0bad, out ttl, out rcode);
+                    Check("DNS вживую: 77.88.8.8 → gosuslugi.ru = " + (live != null && live.Count > 0 ? string.Join(".", live[0]) : "—"),
+                          live != null && live.Count > 0);
+                }
+            }
+            catch (Exception ex) { Console.WriteLine("  (живой DNS-запрос не прошёл: " + ex.Message + ")"); }
         }
 
         // ---------- мост к .NET вместо WinRT ----------

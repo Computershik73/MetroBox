@@ -3350,6 +3350,7 @@ namespace VlessApp
                 var v = Windows.Storage.ApplicationData.Current.LocalSettings.Values;
                 PreferChaChaToggle.IsOn = (v["v_PreferChaCha"] as bool?) ?? false;
                 FragmentToggle.IsOn = (v["v_FragmentOnCellular"] as bool?) ?? true;
+                BypassToggle.IsOn = (v["v_BypassEnabled"] as bool?) ?? true;
                 VerboseLogToggle.IsOn = (v["v_DebugLog"] as bool?) ?? false;
             }
             catch { }
@@ -3390,6 +3391,17 @@ namespace VlessApp
             try
             {
                 Windows.Storage.ApplicationData.Current.LocalSettings.Values["v_FragmentOnCellular"] = FragmentToggle.IsOn;
+            }
+            catch { }
+        }
+
+        // Российские сервисы мимо VPN (BypassRules в туннеле). По умолчанию включено.
+        private void BypassToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_initingSettings) return;
+            try
+            {
+                Windows.Storage.ApplicationData.Current.LocalSettings.Values["v_BypassEnabled"] = BypassToggle.IsOn;
             }
             catch { }
         }

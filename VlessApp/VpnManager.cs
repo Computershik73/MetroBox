@@ -122,6 +122,8 @@ namespace VlessApp
             s["v_FragPackets"] = p.FragmentPackets ?? "";
             s["v_FragLength"] = p.FragmentLength ?? "";
             s["v_FragInterval"] = p.FragmentInterval ?? "";
+            // Правила подписки «мимо VPN» (к встроенному списку российских сервисов).
+            s["v_BypassDomains"] = p.DirectRules ?? "";
             s["v_SsPrefix"] = p.IsShadowsocks ? (p.SsPrefix ?? "") : "";
             // Адрес TUN-интерфейса, по которому интерфейс понимает, что туннель поднят.
             s["v_TunIp"] = p.IsAmneziaWg ? (AwgAddressOf(p.AwgConfig) ?? "") : "11.16.1.1";

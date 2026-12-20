@@ -38,6 +38,10 @@ namespace VlessApp
         [DataMember] public string FragmentPackets { get; set; } = "";
         [DataMember] public string FragmentLength { get; set; } = "";
         [DataMember] public string FragmentInterval { get; set; } = "";
+        // Домены, которые провайдер в своём конфиге пускает мимо VPN (routing → direct),
+        // по одному правилу в строке (domain:/full:/keyword:). Туннель добавляет их к
+        // встроенному списку российских сервисов.
+        [DataMember] public string DirectRules { get; set; } = "";
         [DataMember] public string Security { get; set; } = "reality";
         [DataMember] public string Flow { get; set; }
         [DataMember] public string Sni { get; set; }
@@ -618,6 +622,28 @@ namespace VlessApp
             p.FragmentInterval = GetJsonText(frag, "interval").Trim();
             if (p.FragmentPackets.Length == 0) p.FragmentPackets = "tlshello";
             AppLog.W($"    нарезка ClientHello из подписки: packets={p.FragmentPackets}, length={p.FragmentLength}, interval={p.FragmentInterval}");
+        }
+
+        // routing.rules с outboundTag "direct" — домены, которые провайдер пускает мимо VPN
+        // (сервисы, не пускающие иностранные IP). geosite:/regexp: туннель пропускает.
+        private static void ApplyDirectRules(List<VlessProfile> list, int start, JsonObject config)
+        {
+            var rules = GetJsonArray(GetJsonObject(config, "routing"), "rules");
+            if (rules == null) return;
+            var domains = new List<string>();
+            foreach (var rv in rules)
+            {
+                if (rv.ValueType != JsonValueType.Object) continue;
+                var r = rv.GetObject();
+                if (!string.Equals(GetJsonString(r, "outboundTag"), "direct", StringComparison.OrdinalIgnoreCase)) continue;
+                var ds = GetJsonArray(r, "domain");
+                if (ds == null) continue;
+                foreach (var d in ds)
+                    if (d.ValueType == JsonValueType.String && !domains.Contains(d.GetString())) domains.Add(d.GetString());
+            }
+            if (domains.Count == 0) return;
+            string joined = string.Join("\n", domains);
+            for (int i = start; i < list.Count; i++) if (!list[i].IsSeparator) list[i].DirectRules = joined;
         }
 
         // Конфиг с балансировщиком даёт несколько серверов под одним именем («🇩🇪 Германия»
@@ -2028,6 +2054,7 @@ namespace VlessApp
                                     }
 
                                     NameBalancerEntries(list, configStart, remarks);
+                                    ApplyDirectRules(list, configStart, obj);
                                 }
                             }
                         }
