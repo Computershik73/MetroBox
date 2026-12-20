@@ -21,7 +21,7 @@ namespace VlessVpnTask
             "sberbank.ru", "sber.ru", "tbank.ru", "tinkoff.ru", "cdn-tinkoff.ru", "t-static.ru", "tinsurance.ru",
             "vtb.ru", "alfabank.ru", "gazprombank.ru", "yoomoney.ru", "yookassa.ru", "nspk.ru",
             // магазины и доставка
-            "ozon.ru", "ozone.ru", "wildberries.ru", "wb.ru", "wbbasket.ru", "avito.ru", "avito.st", "megamarket.ru",
+            "ozon.ru", "ozone.ru", "ozonusercontent.com", "ozonru.me", "wildberries.ru", "wb.ru", "wbbasket.ru", "avito.ru", "avito.st", "megamarket.ru",
             "lamoda.ru", "dns-shop.ru", "goldapple.ru", "detmir.ru", "vseinstrumenti.ru", "magnit.ru", "x5.ru",
             "perekrestok.ru", "5ka.ru", "dixy.ru", "vkusvill.ru", "metro-cc.ru", "samokat.ru", "kuper.ru", "chizhik.ru",
             "cdek.ru", "dodois.io", "burgerkingrus.ru", "vkusnoitochka.ru",
